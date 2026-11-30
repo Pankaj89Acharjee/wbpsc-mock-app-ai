@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import dotenv from "dotenv";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 import { inflateRawSync } from "node:zlib";
 import { GoogleGenAI, Type } from "@google/genai";
 import { z } from "zod";
@@ -3214,6 +3215,184 @@ const ClassifyMonthBodySchema = z.object({
   monthKey: z.string().regex(/^\d{4}-\d{2}$/),
 });
 
+const StartBackgroundJobBodySchema = z.object({
+  mode: z.enum(["month_batch_fill", "date_range"]),
+  monthKey: z
+    .string()
+    .regex(/^\d{4}-\d{2}$/)
+    .optional(),
+  fromDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  toDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+});
+
+export interface CaBackgroundJob {
+  id: string;
+  label: string;
+  mode: "month_batch_fill" | "date_range";
+  monthKey?: string;
+  fromDate: string;
+  toDate: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  totalDatesInRange: number;
+  skippedExistingDates: string[];
+  queuedDates: string[];
+  completedDates: string[];
+  failedDates: Array<{ date: string; reason: string }>;
+  currentDate: string | null;
+  progressPct: number;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  message: string;
+}
+
+const caBackgroundJobs = new Map<string, CaBackgroundJob>();
+const caBackgroundCancelRequested = new Set<string>();
+
+function pruneOldBackgroundJobs(): void {
+  if (caBackgroundJobs.size <= 20) return;
+  const entries = Array.from(caBackgroundJobs.values()).sort((a, b) =>
+    b.startedAt.localeCompare(a.startedAt)
+  );
+  for (const job of entries.slice(20)) {
+    if (job.status !== "running") {
+      caBackgroundJobs.delete(job.id);
+      caBackgroundCancelRequested.delete(job.id);
+    }
+  }
+}
+
+/**
+ * Enumerates all ISO dates (YYYY-MM-DD) between fromIso and toIso inclusive,
+ * capped at todayIso and returned newest-first so recent dates appear first in the UI.
+ */
+function enumerateIsoDateRangeDesc(
+  fromIso: string,
+  toIso: string,
+  todayIso: string
+): string[] {
+  const effectiveTo = toIso > todayIso ? todayIso : toIso;
+  if (fromIso > effectiveTo) return [];
+
+  const [fy, fm, fd] = fromIso.split("-").map(Number);
+  const [ty, tm, td] = effectiveTo.split("-").map(Number);
+  const startMs = Date.UTC(fy, fm - 1, fd);
+  const endMs = Date.UTC(ty, tm - 1, td);
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || startMs > endMs) {
+    return [];
+  }
+
+  const dates: string[] = [];
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  for (let ms = endMs; ms >= startMs; ms -= DAY_MS) {
+    const dt = new Date(ms);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(dt.getUTCDate()).padStart(2, "0");
+    dates.push(`${y}-${m}-${d}`);
+    if (dates.length >= 366) break;
+  }
+  return dates;
+}
+
+function runCaBackgroundJobAsync(jobId: string, actorLabel: string): void {
+  setImmediate(() => {
+    void (async () => {
+      const job = caBackgroundJobs.get(jobId);
+      if (!job) return;
+
+      const totalQueued = job.queuedDates.length;
+      if (totalQueued === 0) {
+        job.status = "completed";
+        job.progressPct = 100;
+        job.currentDate = null;
+        job.finishedAt = new Date().toISOString();
+        job.updatedAt = job.finishedAt;
+        job.message = `All ${job.totalDatesInRange} date(s) already exist in DB — existing Current Affairs preserved.`;
+        return;
+      }
+
+      for (let i = 0; i < totalQueued; i++) {
+        if (caBackgroundCancelRequested.has(jobId)) {
+          job.status = "cancelled";
+          job.currentDate = null;
+          job.finishedAt = new Date().toISOString();
+          job.updatedAt = job.finishedAt;
+          job.message = `Stopped by user after completing ${job.completedDates.length} of ${totalQueued} day(s). Existing & generated topics remain saved in DB.`;
+          caBackgroundCancelRequested.delete(jobId);
+          return;
+        }
+
+        const dateStr = job.queuedDates[i];
+        job.currentDate = dateStr;
+        job.updatedAt = new Date().toISOString();
+        job.message = `Generating ${dateStr} (${i + 1} of ${totalQueued})… Existing DB records preserved.`;
+
+        try {
+          await queryClient`
+            DELETE FROM current_affairs_deleted_dates
+            WHERE edition_date = ${dateStr}
+          `;
+          // forceRegenerate: false guarantees any existing topics in DB are NEVER replaced
+          const res = await runAutonomousCurrentAffairsAgent({
+            editionDate: dateStr,
+            targetTopicCount: 14,
+            forceRegenerate: false,
+            actorName: actorLabel,
+          });
+          if (res.topicsCount > 0 || res.alreadyComplete) {
+            job.completedDates.push(dateStr);
+            caAutoScheduler.lastAutoRunAt = new Date().toISOString();
+            caAutoScheduler.lastAutoCollectedDate = dateStr;
+            caAutoScheduler.totalAutoRunsCount += 1;
+          } else {
+            job.failedDates.push({
+              date: dateStr,
+              reason: res.errorDetail || "Returned 0 exam-oriented topics.",
+            });
+          }
+        } catch (err) {
+          job.failedDates.push({
+            date: dateStr,
+            reason: summarizeGeminiErrorReason(
+              err instanceof Error ? err.message : String(err)
+            ),
+          });
+        }
+
+        const processed = job.completedDates.length + job.failedDates.length;
+        job.progressPct = Math.min(99, Math.round((processed / totalQueued) * 100));
+        job.updatedAt = new Date().toISOString();
+      }
+
+      job.currentDate = null;
+      job.progressPct = 100;
+      job.finishedAt = new Date().toISOString();
+      job.updatedAt = job.finishedAt;
+      if (job.completedDates.length === 0 && job.failedDates.length > 0) {
+        job.status = "failed";
+        job.message = `Failed for ${job.failedDates.length} date(s): ${job.failedDates[0]?.reason || "Model error"}`;
+      } else {
+        job.status = "completed";
+        const skipNote =
+          job.skippedExistingDates.length > 0
+            ? ` · ${job.skippedExistingDates.length} existing day(s) preserved`
+            : "";
+        const failNote =
+          job.failedDates.length > 0 ? ` · ${job.failedDates.length} failed` : "";
+        job.message = `Completed ${job.completedDates.length}/${totalQueued} day(s)${skipNote}${failNote}.`;
+      }
+      caBackgroundCancelRequested.delete(jobId);
+    })();
+  });
+}
+
 export const currentAffairsRoutes: FastifyPluginAsync = async (fastify) => {
   await ensureCurrentAffairsSchema();
 
@@ -3697,6 +3876,201 @@ export const currentAffairsRoutes: FastifyPluginAsync = async (fastify) => {
       scheduler: caAutoScheduler,
     };
   });
+
+  /**
+   * POST /current-affairs/jobs/start (Admin Only)
+   * Starts a non-blocking background generation job for either:
+   * - mode: "month_batch_fill" (fills missing/incomplete days of a month)
+   * - mode: "date_range" (fills missing/incomplete days between fromDate and toDate)
+   * NEVER replaces existing Current Affairs already stored in the DB.
+   */
+  fastify.post("/jobs/start", { preHandler: [requireAdmin] }, async (request, reply) => {
+    const user = (await loadSessionUser(request))!;
+    const rawBody = parseRequestBodyObject(request.body);
+    const parsed = StartBackgroundJobBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "Invalid generation parameters. Provide a valid monthKey or fromDate/toDate range.",
+      });
+    }
+
+    const todayIso = getTodayIso();
+    const { mode, monthKey, fromDate: reqFrom, toDate: reqTo } = parsed.data;
+
+    let fromDate = "";
+    let toDate = "";
+    let label = "";
+    let resolvedMonthKey: string | undefined;
+
+    if (mode === "month_batch_fill") {
+      const targetMk = monthKey || todayIso.slice(0, 7);
+      if (targetMk > todayIso.slice(0, 7)) {
+        return reply.status(400).send({
+          error: `Cannot generate Current Affairs for a future month (${targetMk}).`,
+        });
+      }
+      // Prevent duplicate concurrent batch fill for the same month
+      const existingRunning = Array.from(caBackgroundJobs.values()).find(
+        (j) => j.status === "running" && j.mode === "month_batch_fill" && j.monthKey === targetMk
+      );
+      if (existingRunning) {
+        return reply.status(200).send({
+          alreadyRunning: true,
+          job: existingRunning,
+        });
+      }
+
+      const [yStr, mStr] = targetMk.split("-");
+      const daysInMonth = new Date(Number(yStr), Number(mStr), 0).getDate();
+      const endDayIso = `${targetMk}-${String(daysInMonth).padStart(2, "0")}`;
+      fromDate = `${targetMk}-01`;
+      toDate = endDayIso > todayIso ? todayIso : endDayIso;
+      resolvedMonthKey = targetMk;
+      const meta = deriveMonthMeta(fromDate);
+      label = `Batch Fill: ${meta.monthLabelEn}`;
+    } else {
+      if (!reqFrom || !reqTo) {
+        return reply.status(400).send({
+          error: "Please select both From Date and To Date.",
+        });
+      }
+      const orderedFrom = reqFrom <= reqTo ? reqFrom : reqTo;
+      const orderedTo = reqFrom <= reqTo ? reqTo : reqFrom;
+      if (orderedFrom > todayIso) {
+        return reply.status(400).send({
+          error: `From Date (${orderedFrom}) cannot be in the future (Today: ${todayIso}).`,
+        });
+      }
+      fromDate = orderedFrom;
+      toDate = orderedTo > todayIso ? todayIso : orderedTo;
+      label = `Date Range: ${fromDate} → ${toDate}`;
+    }
+
+    const allDatesDesc = enumerateIsoDateRangeDesc(fromDate, toDate, todayIso);
+    if (allDatesDesc.length === 0) {
+      return reply.status(400).send({
+        error: "No valid past or present dates found in the selected range.",
+      });
+    }
+
+    const existingRows = await queryClient<
+      Array<{ edition_date: string; topics_json: CaTopicItem[] }>
+    >`
+      SELECT edition_date, topics_json
+      FROM current_affairs_editions
+      WHERE edition_date >= ${fromDate} AND edition_date <= ${toDate}
+    `;
+
+    const existingTopicCounts = new Map<string, number>();
+    for (const row of existingRows) {
+      const validCount = Array.isArray(row.topics_json)
+        ? row.topics_json.filter(
+            (t) => (t?.headlineEn || "").trim() && !isLegacyStaticSupplementTopic(t)
+          ).length
+        : 0;
+      existingTopicCounts.set(row.edition_date, validCount);
+    }
+
+    const skippedExistingDates: string[] = [];
+    const partialDates: string[] = [];
+    const emptyDates: string[] = [];
+
+    for (const d of allDatesDesc) {
+      const count = existingTopicCounts.get(d) || 0;
+      if (count >= 12) {
+        skippedExistingDates.push(d);
+      } else if (count > 0) {
+        partialDates.push(d);
+      } else {
+        emptyDates.push(d);
+      }
+    }
+
+    // Prioritize empty dates & partial dates (newest first within each group)
+    const queuedDates = [...emptyDates, ...partialDates].sort((a, b) =>
+      b.localeCompare(a)
+    );
+
+    pruneOldBackgroundJobs();
+    const jobId = `ca-job-${randomUUID().slice(0, 8)}`;
+    const nowIso = new Date().toISOString();
+    const job: CaBackgroundJob = {
+      id: jobId,
+      label,
+      mode,
+      monthKey: resolvedMonthKey,
+      fromDate,
+      toDate,
+      status: queuedDates.length > 0 ? "running" : "completed",
+      totalDatesInRange: allDatesDesc.length,
+      skippedExistingDates,
+      queuedDates,
+      completedDates: [],
+      failedDates: [],
+      currentDate: queuedDates[0] || null,
+      progressPct: queuedDates.length > 0 ? 2 : 100,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      finishedAt: queuedDates.length > 0 ? null : nowIso,
+      message:
+        queuedDates.length > 0
+          ? `Started generating ${queuedDates.length} day(s) in background (${skippedExistingDates.length} existing day(s) preserved).`
+          : `All ${allDatesDesc.length} day(s) in this range already have complete Current Affairs stored in DB.`,
+    };
+
+    caBackgroundJobs.set(jobId, job);
+
+    if (queuedDates.length > 0) {
+      const actorLabel =
+        mode === "month_batch_fill"
+          ? `Background Batch Fill (${user.fullName || user.role})`
+          : `Background Date-Range Agent (${user.fullName || user.role})`;
+      runCaBackgroundJobAsync(jobId, actorLabel);
+    }
+
+    return reply.status(202).send({
+      alreadyRunning: false,
+      job,
+    });
+  });
+
+  /**
+   * GET /current-affairs/jobs/status
+   * Returns active and recent background generation jobs so the UI can show
+   * live non-blocking progress without freezing the page.
+   */
+  fastify.get("/jobs/status", { preHandler: [requireUser] }, async () => {
+    const jobs = Array.from(caBackgroundJobs.values())
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+      .slice(0, 8);
+    const activeCount = jobs.filter((j) => j.status === "running").length;
+    return {
+      jobs,
+      activeCount,
+    };
+  });
+
+  /**
+   * POST /current-affairs/jobs/:jobId/cancel (Admin Only)
+   * Requests graceful stop of a running background generation job between dates.
+   */
+  fastify.post(
+    "/jobs/:jobId/cancel",
+    { preHandler: [requireAdmin] },
+    async (request, reply) => {
+      const { jobId } = request.params as { jobId: string };
+      const job = caBackgroundJobs.get(jobId);
+      if (!job) {
+        return reply.status(404).send({ error: "Background job not found." });
+      }
+      if (job.status === "running") {
+        caBackgroundCancelRequested.add(jobId);
+        job.message = `Stopping after current date (${job.currentDate || "finishing"})… Saved topics remain in DB.`;
+        job.updatedAt = new Date().toISOString();
+      }
+      return { job };
+    }
+  );
 
   /**
    * POST /current-affairs/:id/download
