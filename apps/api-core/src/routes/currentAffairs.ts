@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import dotenv from "dotenv";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 import { inflateRawSync } from "node:zlib";
 import { GoogleGenAI, Type } from "@google/genai";
 import { z } from "zod";
@@ -72,13 +73,10 @@ export interface CaAgentStepLog {
 }
 
 function getGenAIClient(): GoogleGenAI {
-  const apiKey =
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    process.env.VITE_GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error(
-      "GEMINI_API_KEY environment variable is not configured in .env. Please set GEMINI_API_KEY in your root .env file."
+      "GEMINI_API_KEY environment variable is not configured in .env. Please set GEMINI_API_KEY in the environment."
     );
   }
   return new GoogleGenAI({
@@ -91,25 +89,59 @@ function getGenAIClient(): GoogleGenAI {
   });
 }
 
-const GEMINI_FLASH_MODELS = Array.from(
-  new Set([
-    process.env.GEMINI_PRIMARY_MODEL || "gemini-2.5-flash",
-    "gemini-2.5-flash",
-    "gemini-3-flash-preview",
-  ])
-);
+export type ModelTier = "fast" | "balanced" | "deep";
+
+/**
+ * Task-based Gemini model router:
+ * - "fast": lightweight classification, chunking, formatting (Flash Lite -> Hydrogen -> 2.5 Flash)
+ * - "balanced": Google Search grounding, bilingual extraction & summaries (Hydrogen -> 2.5 Flash)
+ * - "deep": complex reasoning / deep document understanding (optional GEMINI_DEEP_MODEL -> Hydrogen -> 2.5 Flash)
+ */
+const GEMINI_MODEL_TIERS: Record<ModelTier, string[]> = {
+  fast: Array.from(
+    new Set([
+      process.env.GEMINI_FAST_MODEL || "gemini-3.1-flash-lite"
+    ])
+  ),
+  balanced: Array.from(
+    new Set([
+      process.env.GEMINI_PRIMARY_MODEL || "gemini-4-hydrogen"
+    ])
+  ),
+  deep: Array.from(
+    new Set([
+      ...(process.env.GEMINI_DEEP_MODEL ? [process.env.GEMINI_DEEP_MODEL] : []),
+      process.env.GEMINI_PRIMARY_MODEL || "gemini-4-hydrogen",
+      "gemini-2.5-flash",
+    ])
+  ),
+};
+
+const DEBUG_VECTOR_DB = process.env.DEBUG_VECTOR_DB !== "false";
+
+function logVectorDebug(stage: "CHUNK" | "DEDUP" | "STORE" | "SEARCH", summary: string, rows?: unknown): void {
+  if (!DEBUG_VECTOR_DB) return;
+  console.log(`\n[VectorDB:${stage}] ${summary}`);
+  if (Array.isArray(rows) && rows.length > 0) {
+    console.table(rows);
+  } else if (rows && typeof rows === "object") {
+    console.log(rows);
+  }
+}
 
 async function generateContentWithFallback(
   params: {
     contents: any;
     config?: any;
   },
-  timeoutMs: number = 42000
+  timeoutMs: number = 42000,
+  tier: ModelTier = "balanced"
 ): Promise<{ response: any; modelUsed: string }> {
   const ai = getGenAIClient();
+  const candidates = GEMINI_MODEL_TIERS[tier] || GEMINI_MODEL_TIERS.balanced;
   let lastError: unknown = null;
 
-  for (const modelName of GEMINI_FLASH_MODELS) {
+  for (const modelName of candidates) {
     try {
       const callPromise = ai.models.generateContent({
         model: modelName,
@@ -125,7 +157,7 @@ async function generateContentWithFallback(
       lastError = err;
     }
   }
-  throw lastError || new Error("All Gemini Flash models failed.");
+  throw lastError || new Error(`All Gemini models failed for tier "${tier}".`);
 }
 
 function safeParseJsonObject(rawText: string): Record<string, any> {
@@ -562,7 +594,7 @@ export async function ensureCurrentAffairsSchema(): Promise<void> {
       const currentToday = getTodayIso();
       caAutoScheduler.lastAutoRunAt = new Date().toISOString();
       caAutoScheduler.lastAutoCollectedDate = currentToday;
-      void seedFullYearClerkshipArchive().catch(() => {});
+      void seedFullYearClerkshipArchive().catch(() => { });
     }, 30 * 60 * 1000); // Checks every 30 minutes
   }
 }
@@ -1015,45 +1047,45 @@ async function seedFullYearClerkshipArchive(): Promise<void> {
       'Comprehensive 12-topic exam-oriented synthesis grounded on PYQArena (The Hindu 2nd Sept 2026), GKToday, PIB & WB Gazette across Polity, WB Special, Economy, Space, Sports, Awards, Defence & Indices.',
       'PYQArena (দ্য হিন্দু ২ সেপ্টেম্বর ২০২৬), GKToday এবং পিআইবি ভিত্তিক ১২টি অত্যন্ত গুরুত্বপূর্ণ পরীক্ষা-কেন্দ্রিক কারেন্ট অ্যাফেয়ার্স ও ক্যাটাগরিভিত্তিক সংকলন।',
       ${JSON.stringify([
-        "https://www.pyqarena.com/current-affairs-from-the-hindu-2nd-september-2026/",
-        "https://www.gktoday.in/current-affairs/",
-        "https://pib.gov.in",
-        "https://www.thehindu.com",
-      ])}::jsonb,
+    "https://www.pyqarena.com/current-affairs-from-the-hindu-2nd-september-2026/",
+    "https://www.gktoday.in/current-affairs/",
+    "https://pib.gov.in",
+    "https://www.thehindu.com",
+  ])}::jsonb,
       ${JSON.stringify([
-        {
-          stepNumber: 1,
-          agentRole: "Web-Scout & Source Harvester Agent",
-          actionSummary: "Grounded on PYQArena (The Hindu 2nd Sept 2026) + GKToday + PIB",
-          status: "completed",
-          durationMs: 640,
-          details: "Harvested 12 high-probability WBPSC Clerkship & WBCS Prelims topics across all 10 exam categories.",
-        },
-        {
-          stepNumber: 2,
-          agentRole: "Monthly Category Classifier Agent",
-          actionSummary: "Classified all 12 topics into Sports, Awards, Science, Polity, Economy, WB Special, Defence & Indices",
-          status: "completed",
-          durationMs: 420,
-          details: "Assigned deterministic category tags for end-of-month categorized PDF capsule compilation.",
-        },
-        {
-          stepNumber: 3,
-          agentRole: "Concise Exam-Point Synthesizer Agent",
-          actionSummary: "Distilled 48 concise bullet points + 12 Static GK Hooks + 12 Exam Traps",
-          status: "completed",
-          durationMs: 510,
-          details: "Formatted for Floating Animated Flashcard Deck and Categorized Monthly PDF.",
-        },
-        {
-          stepNumber: 4,
-          agentRole: "Fact-Critic & PYQ MCQ Generator Agent",
-          actionSummary: "Verified constitutional articles, dates, and generated bilingual PYQ MCQs",
-          status: "completed",
-          durationMs: 450,
-          details: "Zero duplicate stems; verified Bengali conjuncts.",
-        },
-      ])}::jsonb,
+    {
+      stepNumber: 1,
+      agentRole: "Web-Scout & Source Harvester Agent",
+      actionSummary: "Grounded on PYQArena (The Hindu 2nd Sept 2026) + GKToday + PIB",
+      status: "completed",
+      durationMs: 640,
+      details: "Harvested 12 high-probability WBPSC Clerkship & WBCS Prelims topics across all 10 exam categories.",
+    },
+    {
+      stepNumber: 2,
+      agentRole: "Monthly Category Classifier Agent",
+      actionSummary: "Classified all 12 topics into Sports, Awards, Science, Polity, Economy, WB Special, Defence & Indices",
+      status: "completed",
+      durationMs: 420,
+      details: "Assigned deterministic category tags for end-of-month categorized PDF capsule compilation.",
+    },
+    {
+      stepNumber: 3,
+      agentRole: "Concise Exam-Point Synthesizer Agent",
+      actionSummary: "Distilled 48 concise bullet points + 12 Static GK Hooks + 12 Exam Traps",
+      status: "completed",
+      durationMs: 510,
+      details: "Formatted for Floating Animated Flashcard Deck and Categorized Monthly PDF.",
+    },
+    {
+      stepNumber: 4,
+      agentRole: "Fact-Critic & PYQ MCQ Generator Agent",
+      actionSummary: "Verified constitutional articles, dates, and generated bilingual PYQ MCQs",
+      status: "completed",
+      durationMs: 450,
+      details: "Zero duplicate stems; verified Bengali conjuncts.",
+    },
+  ])}::jsonb,
       ${JSON.stringify(sept2Topics)}::jsonb,
       ${JSON.stringify(sept2Mcqs)}::jsonb,
       '12-Topic Hooks: [84th Amend = 2026 Freeze] · [Tamluk 1942 = Satish Samanta] · [ULI = RBIH] · [Chandrayaan-4 = Sample Return] · [45th Chess Olympiad = Double Gold Budapest] · [GII = Rank 39 (WIPO)] · [SC Sub-Classification = 7-Judge Davinder Singh]',
@@ -1086,844 +1118,541 @@ async function seedFullYearClerkshipArchive(): Promise<void> {
     topics: CaTopicItem[];
     mcqs: CaMcqItem[];
   }> = [
-    {
-      editionDate: "2025-11-26",
-      titleEn: "November 2025 Categorized Monthly Capsule — Samvidhan Divas, COP29 Climate Finance & 56th Tiger Reserve",
-      titleBn: "নভেম্বর ২০২৫ ক্যাটাগরিভিত্তিক মাসিক ক্যাপসুল — সংবিধান দিবস, COP29 জলবায়ু সম্মেলন ও ৫৬তম টাইগার রিজার্ভ",
-      summaryEn: "Categorized November 2025 digest covering Constitution Day (26 Nov), UNFCCC COP29 Climate Finance, Guru Ghasidas-Tamor Pingla (56th Tiger Reserve), and Booker/Jnanpith Literary Honours.",
-      summaryBn: "নভেম্বর ২০২৫-এর ক্যাটাগরিভিত্তিক কারেন্ট অ্যাফেয়ার্স: সংবিধান দিবস (২৬ নভেম্বর), COP29 জলবায়ু সম্মেলন এবং ৫৬তম টাইগার রিজার্ভ।",
-      mnemonicsEn: "[26 Nov 1949 = Samvidhan Divas] · [COP29 = Baku, Azerbaijan] · [COP30 = Belem, Brazil] · [Tiger Reserve #56 = Guru Ghasidas-Tamor Pingla (Chhattisgarh)]",
-      mnemonicsBn: "[২৬ নভেম্বর ১৯৪৯ = সংবিধান দিবস] · [COP29 = বাকু, আজারবাইজান] · [৫৬তম টাইগার রিজার্ভ = গুরু ঘাসিদাস-তমোর পিংলা (ছত্তিশগড়)]",
-      topics: [
-        {
-          id: "ca-2025-11-26-1",
-          category: "Polity & Governance",
-          headlineEn: "Samvidhan Divas (26 November) — Adoption of the Indian Constitution & Drafting Committee",
-          headlineBn: "সংবিধান দিবস (২৬ নভেম্বর) — ভারতীয় সংবিধান গ্রহণ ও খসড়া কমিটি",
-          sourceTag: "GKToday · PIB Polity",
-          whyInNewsEn: "India observed Samvidhan Divas (Constitution Day) on 26 November commemorating the adoption of the Constitution by the Constituent Assembly on 26 November 1949.",
-          whyInNewsBn: "১৯৪৯ সালের ২৬ নভেম্বর গণপরিষদ কর্তৃক ভারতীয় সংবিধান গৃহীত হওয়ার স্মরণে ২৬ নভেম্বর সংবিধান দিবস উদযাপিত হয়েছে।",
-          examPointsEn: [
-            "Adopted on 26 November 1949 (observed as Constitution Day / Samvidhan Divas since 2015); came into full force on 26 January 1950.",
-            "Articles relating to citizenship (Arts. 5–9), elections (Art. 324), and provisional Parliament came into force immediately on 26 November 1949.",
-            "Constituent Assembly took 2 years, 11 months, and 18 days across 11 sessions; Dr. B.R. Ambedkar chaired the 7-member Drafting Committee (set up on 29 August 1947).",
-            "Original Constitution was handwritten in English by Prem Behari Narain Raizada and illuminated by Nandalal Bose and Beohar Rammanohar Sinha of Santiniketan (Visva-Bharati).",
-          ],
-          examPointsBn: [
-            "১৯৪৯ সালের ২৬ নভেম্বর সংবিধান গৃহীত হয় (২০১৫ সাল থেকে এই দিনটি 'সংবিধান দিবস' হিসেবে পালিত হচ্ছে) এবং ১৯৫০ সালের ২৬ জানুয়ারি কার্যকর হয়।",
-            "নাগরিকত্ব (ধারা ৫–৯) ও নির্বাচন কমিশন (ধারা ৩২৪) সংক্রান্ত ধারাগুলি ১৯৪৯ সালের ২৬ নভেম্বরই কার্যকর হয়েছিল।",
-            "গণপরিষদের মোট সময় লেগেছিল ২ বছর ১১ মাস ১৮ দিন; খসড়া কমিটির (Drafting Committee) চেয়ারম্যান ছিলেন ড. বি. আর. আম্বেদকর।",
-            "মূল সংবিধানটি ইংরেজিতে ক্যালিগ্রাফি করেন প্রেম বিহারী নারায়ণ রাইজাদা এবং অলংকরণ করেন শান্তিনিকেতনের কলাভবনের নন্দলাল বসু ও রামমনোহর সিনহা।",
-          ],
-          staticGkLinkEn: "Constituent Assembly first met on 9 December 1946 with Dr. Sachchidananda Sinha as temporary President; Dr. Rajendra Prasad was elected permanent President on 11 December 1946.",
-          staticGkLinkBn: "গণপরিষদের প্রথম অধিবেশন বসে ১৯৪৬ সালের ৯ ডিসেম্বর (অস্থায়ী সভাপতি: ড. সচ্চিদানন্দ সিনহা; স্থায়ী সভাপতি: ড. রাজেন্দ্র প্রসাদ, ১১ ডিসেম্বর ১৯৪৬)।",
-          examTrapEn: "Trap: Constitution was ADOPTED on 26 November 1949, but ENFORCED on 26 January 1950.",
-          examTrapBn: "সতর্কতা: সংবিধান 'গৃহীত' (Adopted) হয় ২৬ নভেম্বর ১৯৪৯, কিন্তু 'কার্যকর' (Enforced) হয় ২৬ জানুয়ারি ১৯৫০।",
-        },
-        {
-          id: "ca-2026-11-15-2",
-          category: "Environment & GI Tags",
-          headlineEn: "UNFCCC COP29 Climate Summit (Baku) & Guru Ghasidas-Tamor Pingla Notified as 56th Tiger Reserve",
-          headlineBn: "UNFCCC COP29 জলবায়ু সম্মেলন (বাকু) এবং ভারতের ৫৬তম টাইগার রিজার্ভ 'গুরু ঘাসিদাস-তমোর পিংলা'",
-          sourceTag: "GKToday Environment · NTCA",
-          whyInNewsEn: "UNFCCC COP29 concluded in Baku (Azerbaijan) with a New Collective Quantified Goal (NCQG) on climate finance, while India notified its 56th Tiger Reserve in Chhattisgarh.",
-          whyInNewsBn: "আজারবাইজানের বাকুতে COP29 জলবায়ু সম্মেলন সম্পন্ন হয়েছে এবং ছত্তিশগড়ের গুরু ঘাসিদাস-তমোর পিংলা ভারতের ৫৬তম টাইগার রিজার্ভ হিসেবে ঘোষিত হয়েছে।",
-          examPointsEn: [
-            "COP29 hosted in Baku, Azerbaijan; agreed on $300 billion/year climate finance goal by 2035 for developing nations (COP30 to be hosted in Belem, Brazil).",
-            "Guru Ghasidas-Tamor Pingla Tiger Reserve in Chhattisgarh notified as India's 56th Tiger Reserve (3rd largest in India after Nagarjunasagar-Srisailam in AP and Manas in Assam).",
-            "West Bengal has 2 Tiger Reserves: Sundarbans Tiger Reserve (South 24 Parganas) and Buxa Tiger Reserve (Alipurduar).",
-            "Project Tiger was launched on 1 April 1973 from Jim Corbett National Park (Uttarakhand); National Tiger Conservation Authority (NTCA) is a statutory body under the Wildlife Protection Act, 1972.",
-          ],
-          examPointsBn: [
-            "আজারবাইজানের বাকুতে COP29 অনুষ্ঠিত হয়েছে (পরবর্তী COP30 ব্রাজিলের বেলেম শহরে অনুষ্ঠিত হবে)।",
-            "ছত্তিশগড়ের 'গুরু ঘাসিদাস-তমোর পিংলা' ভারতের ৫৬তম টাইগার রিজার্ভ (আয়তনের দিক থেকে নাগার্জুনসাগর-শ্রীশৈলম ও মানসের পর ভারতের ৩য় বৃহত্তম)।",
-            "পশ্চিমবঙ্গে ২টি টাইগার রিজার্ভ রয়েছে: সুন্দরবন টাইগার রিজার্ভ এবং বক্সা টাইগার রিজার্ভ (আলিপুরদুয়ার)।",
-            "১৯৭৩ সালের ১ এপ্রিল প্রজেক্ট টাইগার চালু হয়; NTCA হলো ১৯৭২ সালের বন্যপ্রাণী সুরক্ষা আইনের অধীনে গঠিত একটি বিধিবদ্ধ সংস্থা।",
-          ],
-          staticGkLinkEn: "Madhya Pradesh is known as the 'Tiger State of India' with the highest tiger population (785 tigers).",
-          staticGkLinkBn: "মধ্যপ্রদেশকে ভারতের 'টাইগার স্টেট' বলা হয় (সর্বাধিক বাঘের সংখ্যা: ৭৮৫টি)।",
-          examTrapEn: "Trap: Largest Tiger Reserve in India by area is Nagarjunasagar-Srisailam (Andhra Pradesh), NOT Corbett.",
-          examTrapBn: "সতর্কতা: ভারতের বৃহত্তম টাইগার রিজার্ভ হলো অন্ধ্রপ্রদেশের নাগার্জুনসাগর-শ্রীশৈলম।",
-        },
-        {
-          id: "ca-2026-11-15-3",
-          category: "Awards & Honours",
-          headlineEn: "Booker Prize ('Orbital' by Samantha Harvey) & Jnanpith Award (Gulzar & Jagadguru Rambhadracharya)",
-          headlineBn: "বুকার পুরস্কার ('অরবিটাল' — সামান্থা হার্ভে) এবং ৫৮তম জ্ঞানপীঠ পুরস্কার",
-          sourceTag: "GKToday Awards · The Hindu Literary",
-          whyInNewsEn: "British author Samantha Harvey won the Booker Prize for her space-station novel 'Orbital', while the 58th Jnanpith Award honoured Urdu poet Gulzar and Sanskrit scholar Rambhadracharya.",
-          whyInNewsBn: "ব্রিটিশ লেখিকা সামান্থা হার্ভে তাঁর 'Orbital' উপন্যাসের জন্য বুকার পুরস্কার জিতেছেন এবং গুলজার ও জগদ্গুরু রামভদ্রাচার্য ৫৮তম জ্ঞানপীঠ পুরস্কারে ভূষিত হয়েছেন।",
-          examPointsEn: [
-            "Samantha Harvey won the Booker Prize for 'Orbital', a novel set aboard the International Space Station over a single 24-hour day (16 orbits of Earth).",
-            "58th Jnanpith Award (India's highest literary award, instituted in 1961) was jointly conferred on Gulzar (Urdu) and Jagadguru Rambhadracharya (Sanskrit).",
-            "First recipient of the Jnanpith Award: G. Sankara Kurup (1965, Malayalam); First Bengali recipient: Tarasankar Bandyopadhyay ('Ganadevata', 1966).",
-            "First woman to win the Jnanpith Award was Bengali novelist Ashapurna Devi in 1976 for 'Pratham Pratishruti'.",
-          ],
-          examPointsBn: [
-            "আন্তর্জাতিক মহাকাশ স্টেশনের পটভূমিতে রচিত 'Orbital' উপন্যাসের জন্য সামান্থা হার্ভে বুকার পুরস্কার লাভ করেছেন।",
-            "৫৮তম জ্ঞানপীঠ পুরস্কার (ভারতের সর্বোচ্চ সাহিত্য সম্মান) যৌথভাবে পেয়েছেন গুলজার (উর্দু) এবং জগদ্গুরু রামভদ্রাচার্য (সংস্কৃত)।",
-            "প্রথম জ্ঞানপীঠ প্রাপক: জি. শঙ্কর কুরুপ (১৯৬৫, মালয়ালম); প্রথম বাঙালি প্রাপক: তারাশঙ্কর বন্দ্যোপাধ্যায় ('গণদেবতা', ১৯৬৬)।",
-            "প্রথম মহিলা হিসেবে জ্ঞানপীঠ পুরস্কার পান আশাপূর্ণা দেবী ১৯৭৬ সালে ('প্রথম প্রতিশ্রুতি' উপন্যাসের জন্য)।",
-          ],
-          staticGkLinkEn: "Other Bengali Jnanpith laureates: Bishnu Dey (1971), Subhash Mukhopadhyay (1991), Mahasweta Devi (1996), Sankha Ghosh (2016), and Amitav Ghosh (2018 — first in English).",
-          staticGkLinkBn: "অমিতাভ ঘোষ ২০১৮ সালে প্রথম ইংরেজি ভাষার লেখক হিসেবে জ্ঞানপীঠ পুরস্কার পান।",
-          examTrapEn: "Trap: International Booker Prize (for translated fiction) was won by Jenny Erpenbeck ('Kairos'), whereas the main Booker Prize was won by Samantha Harvey ('Orbital').",
-          examTrapBn: "সতর্কতা: মূল বুকার পুরস্কার জিতেছে 'Orbital' (সামান্থা হার্ভে), আর ইন্টারন্যাশনাল বুকার জিতেছে 'Kairos' (জেনি এরপেনবেক)।",
-        },
-      ],
-      mcqs: [
-        {
-          id: "mcq-2026-11-15-1",
-          category: "Awards & Honours",
-          stem: {
-            en: "Who was the first woman in India to receive the prestigious Jnanpith Award (in 1976 for the Bengali novel 'Pratham Pratishruti')?",
-            bn: "ভারতের প্রথম মহিলা হিসেবে কে ১৯৭৬ সালে 'প্রথম প্রতিশ্রুতি' উপন্যাসের জন্য জ্ঞানপীঠ পুরস্কার লাভ করেন?",
+      {
+        editionDate: "2025-11-26",
+        titleEn: "November 2025 Categorized Monthly Capsule — Samvidhan Divas, COP29 Climate Finance & 56th Tiger Reserve",
+        titleBn: "নভেম্বর ২০২৫ ক্যাটাগরিভিত্তিক মাসিক ক্যাপসুল — সংবিধান দিবস, COP29 জলবায়ু সম্মেলন ও ৫৬তম টাইগার রিজার্ভ",
+        summaryEn: "Categorized November 2025 digest covering Constitution Day (26 Nov), UNFCCC COP29 Climate Finance, Guru Ghasidas-Tamor Pingla (56th Tiger Reserve), and Booker/Jnanpith Literary Honours.",
+        summaryBn: "নভেম্বর ২০২৫-এর ক্যাটাগরিভিত্তিক কারেন্ট অ্যাফেয়ার্স: সংবিধান দিবস (২৬ নভেম্বর), COP29 জলবায়ু সম্মেলন এবং ৫৬তম টাইগার রিজার্ভ।",
+        mnemonicsEn: "[26 Nov 1949 = Samvidhan Divas] · [COP29 = Baku, Azerbaijan] · [COP30 = Belem, Brazil] · [Tiger Reserve #56 = Guru Ghasidas-Tamor Pingla (Chhattisgarh)]",
+        mnemonicsBn: "[২৬ নভেম্বর ১৯৪৯ = সংবিধান দিবস] · [COP29 = বাকু, আজারবাইজান] · [৫৬তম টাইগার রিজার্ভ = গুরু ঘাসিদাস-তমোর পিংলা (ছত্তিশগড়)]",
+        topics: [
+          {
+            id: "ca-2025-11-26-1",
+            category: "Polity & Governance",
+            headlineEn: "Samvidhan Divas (26 November) — Adoption of the Indian Constitution & Drafting Committee",
+            headlineBn: "সংবিধান দিবস (২৬ নভেম্বর) — ভারতীয় সংবিধান গ্রহণ ও খসড়া কমিটি",
+            sourceTag: "GKToday · PIB Polity",
+            whyInNewsEn: "India observed Samvidhan Divas (Constitution Day) on 26 November commemorating the adoption of the Constitution by the Constituent Assembly on 26 November 1949.",
+            whyInNewsBn: "১৯৪৯ সালের ২৬ নভেম্বর গণপরিষদ কর্তৃক ভারতীয় সংবিধান গৃহীত হওয়ার স্মরণে ২৬ নভেম্বর সংবিধান দিবস উদযাপিত হয়েছে।",
+            examPointsEn: [
+              "Adopted on 26 November 1949 (observed as Constitution Day / Samvidhan Divas since 2015); came into full force on 26 January 1950.",
+              "Articles relating to citizenship (Arts. 5–9), elections (Art. 324), and provisional Parliament came into force immediately on 26 November 1949.",
+              "Constituent Assembly took 2 years, 11 months, and 18 days across 11 sessions; Dr. B.R. Ambedkar chaired the 7-member Drafting Committee (set up on 29 August 1947).",
+              "Original Constitution was handwritten in English by Prem Behari Narain Raizada and illuminated by Nandalal Bose and Beohar Rammanohar Sinha of Santiniketan (Visva-Bharati).",
+            ],
+            examPointsBn: [
+              "১৯৪৯ সালের ২৬ নভেম্বর সংবিধান গৃহীত হয় (২০১৫ সাল থেকে এই দিনটি 'সংবিধান দিবস' হিসেবে পালিত হচ্ছে) এবং ১৯৫০ সালের ২৬ জানুয়ারি কার্যকর হয়।",
+              "নাগরিকত্ব (ধারা ৫–৯) ও নির্বাচন কমিশন (ধারা ৩২৪) সংক্রান্ত ধারাগুলি ১৯৪৯ সালের ২৬ নভেম্বরই কার্যকর হয়েছিল।",
+              "গণপরিষদের মোট সময় লেগেছিল ২ বছর ১১ মাস ১৮ দিন; খসড়া কমিটির (Drafting Committee) চেয়ারম্যান ছিলেন ড. বি. আর. আম্বেদকর।",
+              "মূল সংবিধানটি ইংরেজিতে ক্যালিগ্রাফি করেন প্রেম বিহারী নারায়ণ রাইজাদা এবং অলংকরণ করেন শান্তিনিকেতনের কলাভবনের নন্দলাল বসু ও রামমনোহর সিনহা।",
+            ],
+            staticGkLinkEn: "Constituent Assembly first met on 9 December 1946 with Dr. Sachchidananda Sinha as temporary President; Dr. Rajendra Prasad was elected permanent President on 11 December 1946.",
+            staticGkLinkBn: "গণপরিষদের প্রথম অধিবেশন বসে ১৯৪৬ সালের ৯ ডিসেম্বর (অস্থায়ী সভাপতি: ড. সচ্চিদানন্দ সিনহা; স্থায়ী সভাপতি: ড. রাজেন্দ্র প্রসাদ, ১১ ডিসেম্বর ১৯৪৬)।",
+            examTrapEn: "Trap: Constitution was ADOPTED on 26 November 1949, but ENFORCED on 26 January 1950.",
+            examTrapBn: "সতর্কতা: সংবিধান 'গৃহীত' (Adopted) হয় ২৬ নভেম্বর ১৯৪৯, কিন্তু 'কার্যকর' (Enforced) হয় ২৬ জানুয়ারি ১৯৫০।",
           },
-          options: {
-            A: { en: "Mahasweta Devi", bn: "মহাশ্বেতা দেবী" },
-            B: { en: "Ashapurna Devi", bn: "আশাপূর্ণা দেবী" },
-            C: { en: "Amrita Pritam", bn: "অমৃতা প্রীতম" },
-            D: { en: "Leela Majumdar", bn: "লীলা মজুমদার" },
+          {
+            id: "ca-2026-11-15-2",
+            category: "Environment & GI Tags",
+            headlineEn: "UNFCCC COP29 Climate Summit (Baku) & Guru Ghasidas-Tamor Pingla Notified as 56th Tiger Reserve",
+            headlineBn: "UNFCCC COP29 জলবায়ু সম্মেলন (বাকু) এবং ভারতের ৫৬তম টাইগার রিজার্ভ 'গুরু ঘাসিদাস-তমোর পিংলা'",
+            sourceTag: "GKToday Environment · NTCA",
+            whyInNewsEn: "UNFCCC COP29 concluded in Baku (Azerbaijan) with a New Collective Quantified Goal (NCQG) on climate finance, while India notified its 56th Tiger Reserve in Chhattisgarh.",
+            whyInNewsBn: "আজারবাইজানের বাকুতে COP29 জলবায়ু সম্মেলন সম্পন্ন হয়েছে এবং ছত্তিশগড়ের গুরু ঘাসিদাস-তমোর পিংলা ভারতের ৫৬তম টাইগার রিজার্ভ হিসেবে ঘোষিত হয়েছে।",
+            examPointsEn: [
+              "COP29 hosted in Baku, Azerbaijan; agreed on $300 billion/year climate finance goal by 2035 for developing nations (COP30 to be hosted in Belem, Brazil).",
+              "Guru Ghasidas-Tamor Pingla Tiger Reserve in Chhattisgarh notified as India's 56th Tiger Reserve (3rd largest in India after Nagarjunasagar-Srisailam in AP and Manas in Assam).",
+              "West Bengal has 2 Tiger Reserves: Sundarbans Tiger Reserve (South 24 Parganas) and Buxa Tiger Reserve (Alipurduar).",
+              "Project Tiger was launched on 1 April 1973 from Jim Corbett National Park (Uttarakhand); National Tiger Conservation Authority (NTCA) is a statutory body under the Wildlife Protection Act, 1972.",
+            ],
+            examPointsBn: [
+              "আজারবাইজানের বাকুতে COP29 অনুষ্ঠিত হয়েছে (পরবর্তী COP30 ব্রাজিলের বেলেম শহরে অনুষ্ঠিত হবে)।",
+              "ছত্তিশগড়ের 'গুরু ঘাসিদাস-তমোর পিংলা' ভারতের ৫৬তম টাইগার রিজার্ভ (আয়তনের দিক থেকে নাগার্জুনসাগর-শ্রীশৈলম ও মানসের পর ভারতের ৩য় বৃহত্তম)।",
+              "পশ্চিমবঙ্গে ২টি টাইগার রিজার্ভ রয়েছে: সুন্দরবন টাইগার রিজার্ভ এবং বক্সা টাইগার রিজার্ভ (আলিপুরদুয়ার)।",
+              "১৯৭৩ সালের ১ এপ্রিল প্রজেক্ট টাইগার চালু হয়; NTCA হলো ১৯৭২ সালের বন্যপ্রাণী সুরক্ষা আইনের অধীনে গঠিত একটি বিধিবদ্ধ সংস্থা।",
+            ],
+            staticGkLinkEn: "Madhya Pradesh is known as the 'Tiger State of India' with the highest tiger population (785 tigers).",
+            staticGkLinkBn: "মধ্যপ্রদেশকে ভারতের 'টাইগার স্টেট' বলা হয় (সর্বাধিক বাঘের সংখ্যা: ৭৮৫টি)।",
+            examTrapEn: "Trap: Largest Tiger Reserve in India by area is Nagarjunasagar-Srisailam (Andhra Pradesh), NOT Corbett.",
+            examTrapBn: "সতর্কতা: ভারতের বৃহত্তম টাইগার রিজার্ভ হলো অন্ধ্রপ্রদেশের নাগার্জুনসাগর-শ্রীশৈলম।",
           },
-          correctOption: "B",
-          explanation: {
-            en: "Ashapurna Devi became the first woman to win the Jnanpith Award in 1976 for her trilogy opener 'Pratham Pratishruti'.",
-            bn: "আশাপূর্ণা দেবী ১৯৭৬ সালে 'প্রথম প্রতিশ্রুতি' উপন্যাসের জন্য প্রথম মহিলা হিসেবে জ্ঞানপীঠ পুরস্কার পান।",
+          {
+            id: "ca-2026-11-15-3",
+            category: "Awards & Honours",
+            headlineEn: "Booker Prize ('Orbital' by Samantha Harvey) & Jnanpith Award (Gulzar & Jagadguru Rambhadracharya)",
+            headlineBn: "বুকার পুরস্কার ('অরবিটাল' — সামান্থা হার্ভে) এবং ৫৮তম জ্ঞানপীঠ পুরস্কার",
+            sourceTag: "GKToday Awards · The Hindu Literary",
+            whyInNewsEn: "British author Samantha Harvey won the Booker Prize for her space-station novel 'Orbital', while the 58th Jnanpith Award honoured Urdu poet Gulzar and Sanskrit scholar Rambhadracharya.",
+            whyInNewsBn: "ব্রিটিশ লেখিকা সামান্থা হার্ভে তাঁর 'Orbital' উপন্যাসের জন্য বুকার পুরস্কার জিতেছেন এবং গুলজার ও জগদ্গুরু রামভদ্রাচার্য ৫৮তম জ্ঞানপীঠ পুরস্কারে ভূষিত হয়েছেন।",
+            examPointsEn: [
+              "Samantha Harvey won the Booker Prize for 'Orbital', a novel set aboard the International Space Station over a single 24-hour day (16 orbits of Earth).",
+              "58th Jnanpith Award (India's highest literary award, instituted in 1961) was jointly conferred on Gulzar (Urdu) and Jagadguru Rambhadracharya (Sanskrit).",
+              "First recipient of the Jnanpith Award: G. Sankara Kurup (1965, Malayalam); First Bengali recipient: Tarasankar Bandyopadhyay ('Ganadevata', 1966).",
+              "First woman to win the Jnanpith Award was Bengali novelist Ashapurna Devi in 1976 for 'Pratham Pratishruti'.",
+            ],
+            examPointsBn: [
+              "আন্তর্জাতিক মহাকাশ স্টেশনের পটভূমিতে রচিত 'Orbital' উপন্যাসের জন্য সামান্থা হার্ভে বুকার পুরস্কার লাভ করেছেন।",
+              "৫৮তম জ্ঞানপীঠ পুরস্কার (ভারতের সর্বোচ্চ সাহিত্য সম্মান) যৌথভাবে পেয়েছেন গুলজার (উর্দু) এবং জগদ্গুরু রামভদ্রাচার্য (সংস্কৃত)।",
+              "প্রথম জ্ঞানপীঠ প্রাপক: জি. শঙ্কর কুরুপ (১৯৬৫, মালয়ালম); প্রথম বাঙালি প্রাপক: তারাশঙ্কর বন্দ্যোপাধ্যায় ('গণদেবতা', ১৯৬৬)।",
+              "প্রথম মহিলা হিসেবে জ্ঞানপীঠ পুরস্কার পান আশাপূর্ণা দেবী ১৯৭৬ সালে ('প্রথম প্রতিশ্রুতি' উপন্যাসের জন্য)।",
+            ],
+            staticGkLinkEn: "Other Bengali Jnanpith laureates: Bishnu Dey (1971), Subhash Mukhopadhyay (1991), Mahasweta Devi (1996), Sankha Ghosh (2016), and Amitav Ghosh (2018 — first in English).",
+            staticGkLinkBn: "অমিতাভ ঘোষ ২০১৮ সালে প্রথম ইংরেজি ভাষার লেখক হিসেবে জ্ঞানপীঠ পুরস্কার পান।",
+            examTrapEn: "Trap: International Booker Prize (for translated fiction) was won by Jenny Erpenbeck ('Kairos'), whereas the main Booker Prize was won by Samantha Harvey ('Orbital').",
+            examTrapBn: "সতর্কতা: মূল বুকার পুরস্কার জিতেছে 'Orbital' (সামান্থা হার্ভে), আর ইন্টারন্যাশনাল বুকার জিতেছে 'Kairos' (জেনি এরপেনবেক)।",
           },
-        },
-      ],
-    },
-    {
-      editionDate: "2026-06-20",
-      titleEn: "June 2026 Categorized Capsule — 18th Lok Sabha Constitution, Nalanda University & T20 World Cup",
-      titleBn: "জুন ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — ১৮তম লোকসভা গঠন, নালন্দা বিশ্ববিদ্যালয় ও টি-২০ বিশ্বকাপ",
-      summaryEn: "Categorized June 2026 digest covering 18th Lok Sabha Speaker & Pro-tem Speaker articles, Nalanda University new campus in Rajgir, and India's ICC Men's T20 World Cup triumph.",
-      summaryBn: "জুন ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: ১৮তম লোকসভার স্পিকার নির্বাচন, রাজগীরে নালন্দা বিশ্ববিদ্যালয়ের নতুন ক্যাম্পাস এবং ভারতের টি-২০ বিশ্বকাপ জয়।",
-      mnemonicsEn: "[Art. 93 = Speaker of Lok Sabha] · [Art. 95(1) = Pro-tem Speaker] · [Nalanda = Founded by Kumaragupta I (5th Century CE)] · [ICC T20 WC = India beat South Africa in Barbados]",
-      mnemonicsBn: "[ধারা ৯৩ = লোকসভার স্পিকার] · [নালন্দা মহাবিহার = প্রথম কুমারগুপ্ত প্রতিষ্ঠিত] · [টি-২০ বিশ্বকাপ = বার্বাডোজে দক্ষিণ আফ্রিকাকে হারিয়ে ভারত চ্যাম্পিয়ন]",
-      topics: [
-        {
-          id: "ca-2026-06-20-1",
-          category: "Sports & Tournaments",
-          headlineEn: "India Wins ICC Men's T20 World Cup (Barbados) & ICC Women's T20 Updates",
-          headlineBn: "ভারতের আইসিসি টি-২০ বিশ্বকাপ জয় (বার্বাডোজ) এবং ক্রীড়া পুরস্কার",
-          sourceTag: "GKToday Sports",
-          whyInNewsEn: "India defeated South Africa by 7 runs in the final at Kensington Oval, Bridgetown (Barbados) to win its second ICC Men's T20 World Cup title.",
-          whyInNewsBn: "ওয়েস্ট ইন্ডিজের বার্বাডোজে ফাইনালে দক্ষিণ আফ্রিকাকে ৭ রানে হারিয়ে ভারত দ্বিতীয়বার আইসিসি পুরুষ টি-২০ বিশ্বকাপ চ্যাম্পিয়ন হয়েছে।",
-          examPointsEn: [
-            "India won its 2nd T20 World Cup title (first was in 2007 under M.S. Dhoni in South Africa) under Captain Rohit Sharma and Coach Rahul Dravid.",
-            "Player of the Match in Final: Virat Kohli (76 runs); Player of the Tournament: Jasprit Bumrah (15 wickets at 4.17 economy).",
-            "Co-hosted by West Indies and USA; India became the first team in history to win the T20 World Cup unbeaten (8–0).",
-            "Following the final, Rohit Sharma, Virat Kohli, and Ravindra Jadeja announced their retirement from T20 Internationals.",
-          ],
-          examPointsBn: [
-            "রোহিত শর্মার নেতৃত্বে ভারত দ্বিতীয়বার টি-২০ বিশ্বকাপ জিতেছে (প্রথমবার ২০০৭ সালে মহেন্দ্র সিং ধোনির নেতৃত্বে)।",
-            "ফাইনালে ম্যাচের সেরা: বিরাট কোহলি (৭৬ রান); টুর্নামেন্টের সেরা (Player of the Tournament): জসপ্রীত বুমরাহ (১৫ উইকেট)।",
-            "ওয়েস্ট ইন্ডিজ ও মার্কিন যুক্তরাষ্ট্র যৌথভাবে এই বিশ্বকাপ আয়োজন করেছিল; ভারত অপরাজিত থেকে চ্যাম্পিয়ন হয়।",
-            "ফাইনালের পর রোহিত শর্মা, বিরাট কোহলি ও রবীন্দ্র জাদেজা আন্তর্জাতিক টি-২০ ক্রিকেট থেকে অবসর ঘোষণা করেন।",
-          ],
-          staticGkLinkEn: "India has won 2 ODI World Cups (1983 under Kapil Dev, 2011 under M.S. Dhoni) and 2 T20 World Cups (2007, 2024).",
-          staticGkLinkBn: "ভারত ২ বার একদিনের বিশ্বকাপ (১৯৮৩, ২০১১) এবং ২ বার টি-২০ বিশ্বকাপ (২০০৭, ২০২৪) জিতেছে।",
-          examTrapEn: "Trap: Player of the Final was Virat Kohli, whereas Player of the Tournament was Jasprit Bumrah.",
-          examTrapBn: "সতর্কতা: ফাইনালের সেরা বিরাট কোহলি, কিন্তু সমগ্র টুর্নামেন্টের সেরা জসপ্রীত বুমরাহ।",
-        },
-        {
-          id: "ca-2026-06-20-2",
-          category: "National & International",
-          headlineEn: "New Campus of Nalanda University Inaugurated at Rajgir (Bihar)",
-          headlineBn: "বিহারের রাজগীরে নালন্দা বিশ্ববিদ্যালয়ের নতুন আন্তর্জাতিক ক্যাম্পাস উদ্বোধন",
-          sourceTag: "PIB · The Hindu Heritage",
-          whyInNewsEn: "A net-zero green campus of the revived Nalanda University was inaugurated near the ancient ruins of Nalanda Mahavihara at Rajgir in Bihar.",
-          whyInNewsBn: "বিহারের রাজগীরে প্রাচীন নালন্দা মহাবিহারের ধ্বংসাবশেষের কাছে নালন্দা বিশ্ববিদ্যালয়ের নতুন 'নেট-জিরো' ক্যাম্পাস উদ্বোধন করা হয়েছে।",
-          examPointsEn: [
-            "Ancient Nalanda Mahavihara was founded in the 5th century CE by Gupta Emperor Kumaragupta I (Shakraditya) and patronized by Harshavardhana and the Pala rulers of Bengal (Dharmapala & Devapala).",
-            "Chinese Buddhist pilgrim Xuanzang (Hiuen Tsang) studied at Nalanda during the reign of Harshavardhana under Abbot Shilabhadra (who hailed from Bengal/Samatata).",
-            "Destroyed around 1193 CE by Turkic military general Bakhtiyar Khilji.",
-            "Modern Nalanda University Act was passed by Parliament in 2010 following the proposal of former President Dr. A.P.J. Abdul Kalam (2006) and the East Asia Summit; Nobel laureate Amartya Sen served as its first Chancellor.",
-          ],
-          examPointsBn: [
-            "প্রাচীন নালন্দা মহাবিহার খ্রিস্টীয় পঞ্চম শতকে গুপ্ত সম্রাট প্রথম কুমারগুপ্ত (শক্রাদিত্য) প্রতিষ্ঠা করেন এবং হর্ষবর্ধন ও বাংলার পাল রাজারা (ধর্মপাল ও দেবপাল) এর পৃষ্ঠপোষকতা করেন।",
-            "চীনা পরিব্রাজক হিউয়েন সাং আচার্য শীলভদ্রের (যিনি বাংলার সমতট অঞ্চলের মানুষ ছিলেন) অধীনে নালন্দায় অধ্যয়ন করেন।",
-            "১১৯৩ খ্রিস্টাব্দ নাগাদ বখতিয়ার খলজি নালন্দা মহাবিহার ধ্বংস করেন।",
-            "প্রাক্তন রাষ্ট্রপতি ড. এ.পি.জে. আবদুল কালামের প্রস্তাবে ২০১০ সালের সংসদের আইনের মাধ্যমে আধুনিক নালন্দা বিশ্ববিদ্যালয় প্রতিষ্ঠিত হয় (প্রথম আচার্য: অমর্ত্য সেন)।",
-          ],
-          staticGkLinkEn: "Ruins of Nalanda Mahavihara were inscribed as a UNESCO World Heritage Site in 2016; Vikramshila University was founded by Pala King Dharmapala.",
-          staticGkLinkBn: "নালন্দা মহাবিহার ২০১৬ সালে ইউনেস্কো বিশ্ব ঐতিহ্য ক্ষেত্রের মর্যাদা পায়; বিক্রমশীলা মহাবিহার প্রতিষ্ঠা করেছিলেন পাল রাজা ধর্মপাল।",
-          examTrapEn: "Trap: Nalanda was founded by Kumaragupta I, whereas Vikramshila and Somapura Mahavihara (Paharpur) were founded by Dharmapala.",
-          examTrapBn: "সতর্কতা: নালন্দা প্রতিষ্ঠা করেন প্রথম কুমারগুপ্ত, কিন্তু বিক্রমশীলা ও সোমপুর মহাবিহার প্রতিষ্ঠা করেন ধর্মপাল।",
-        },
-      ],
-      mcqs: [
-        {
-          id: "mcq-2026-06-20-1",
-          category: "National & International",
-          stem: {
-            en: "Which ancient Gupta ruler founded the Nalanda Mahavihara in the 5th century CE?",
-            bn: "খ্রিস্টীয় পঞ্চম শতকে কোন গুপ্ত সম্রাট প্রাচীন নালন্দা মহাবিহার প্রতিষ্ঠা করেছিলেন?",
+        ],
+        mcqs: [
+          {
+            id: "mcq-2026-11-15-1",
+            category: "Awards & Honours",
+            stem: {
+              en: "Who was the first woman in India to receive the prestigious Jnanpith Award (in 1976 for the Bengali novel 'Pratham Pratishruti')?",
+              bn: "ভারতের প্রথম মহিলা হিসেবে কে ১৯৭৬ সালে 'প্রথম প্রতিশ্রুতি' উপন্যাসের জন্য জ্ঞানপীঠ পুরস্কার লাভ করেন?",
+            },
+            options: {
+              A: { en: "Mahasweta Devi", bn: "মহাশ্বেতা দেবী" },
+              B: { en: "Ashapurna Devi", bn: "আশাপূর্ণা দেবী" },
+              C: { en: "Amrita Pritam", bn: "অমৃতা প্রীতম" },
+              D: { en: "Leela Majumdar", bn: "লীলা মজুমদার" },
+            },
+            correctOption: "B",
+            explanation: {
+              en: "Ashapurna Devi became the first woman to win the Jnanpith Award in 1976 for her trilogy opener 'Pratham Pratishruti'.",
+              bn: "আশাপূর্ণা দেবী ১৯৭৬ সালে 'প্রথম প্রতিশ্রুতি' উপন্যাসের জন্য প্রথম মহিলা হিসেবে জ্ঞানপীঠ পুরস্কার পান।",
+            },
           },
-          options: {
-            A: { en: "Samudragupta", bn: "সমুদ্রগুপ্ত" },
-            B: { en: "Chandragupta II", bn: "দ্বিতীয় চন্দ্রগুপ্ত" },
-            C: { en: "Kumaragupta I", bn: "প্রথম কুমারগুপ্ত" },
-            D: { en: "Skandagupta", bn: "স্কন্দগুপ্ত" },
+        ],
+      },
+      {
+        editionDate: "2026-06-20",
+        titleEn: "June 2026 Categorized Capsule — 18th Lok Sabha Constitution, Nalanda University & T20 World Cup",
+        titleBn: "জুন ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — ১৮তম লোকসভা গঠন, নালন্দা বিশ্ববিদ্যালয় ও টি-২০ বিশ্বকাপ",
+        summaryEn: "Categorized June 2026 digest covering 18th Lok Sabha Speaker & Pro-tem Speaker articles, Nalanda University new campus in Rajgir, and India's ICC Men's T20 World Cup triumph.",
+        summaryBn: "জুন ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: ১৮তম লোকসভার স্পিকার নির্বাচন, রাজগীরে নালন্দা বিশ্ববিদ্যালয়ের নতুন ক্যাম্পাস এবং ভারতের টি-২০ বিশ্বকাপ জয়।",
+        mnemonicsEn: "[Art. 93 = Speaker of Lok Sabha] · [Art. 95(1) = Pro-tem Speaker] · [Nalanda = Founded by Kumaragupta I (5th Century CE)] · [ICC T20 WC = India beat South Africa in Barbados]",
+        mnemonicsBn: "[ধারা ৯৩ = লোকসভার স্পিকার] · [নালন্দা মহাবিহার = প্রথম কুমারগুপ্ত প্রতিষ্ঠিত] · [টি-২০ বিশ্বকাপ = বার্বাডোজে দক্ষিণ আফ্রিকাকে হারিয়ে ভারত চ্যাম্পিয়ন]",
+        topics: [
+          {
+            id: "ca-2026-06-20-1",
+            category: "Sports & Tournaments",
+            headlineEn: "India Wins ICC Men's T20 World Cup (Barbados) & ICC Women's T20 Updates",
+            headlineBn: "ভারতের আইসিসি টি-২০ বিশ্বকাপ জয় (বার্বাডোজ) এবং ক্রীড়া পুরস্কার",
+            sourceTag: "GKToday Sports",
+            whyInNewsEn: "India defeated South Africa by 7 runs in the final at Kensington Oval, Bridgetown (Barbados) to win its second ICC Men's T20 World Cup title.",
+            whyInNewsBn: "ওয়েস্ট ইন্ডিজের বার্বাডোজে ফাইনালে দক্ষিণ আফ্রিকাকে ৭ রানে হারিয়ে ভারত দ্বিতীয়বার আইসিসি পুরুষ টি-২০ বিশ্বকাপ চ্যাম্পিয়ন হয়েছে।",
+            examPointsEn: [
+              "India won its 2nd T20 World Cup title (first was in 2007 under M.S. Dhoni in South Africa) under Captain Rohit Sharma and Coach Rahul Dravid.",
+              "Player of the Match in Final: Virat Kohli (76 runs); Player of the Tournament: Jasprit Bumrah (15 wickets at 4.17 economy).",
+              "Co-hosted by West Indies and USA; India became the first team in history to win the T20 World Cup unbeaten (8–0).",
+              "Following the final, Rohit Sharma, Virat Kohli, and Ravindra Jadeja announced their retirement from T20 Internationals.",
+            ],
+            examPointsBn: [
+              "রোহিত শর্মার নেতৃত্বে ভারত দ্বিতীয়বার টি-২০ বিশ্বকাপ জিতেছে (প্রথমবার ২০০৭ সালে মহেন্দ্র সিং ধোনির নেতৃত্বে)।",
+              "ফাইনালে ম্যাচের সেরা: বিরাট কোহলি (৭৬ রান); টুর্নামেন্টের সেরা (Player of the Tournament): জসপ্রীত বুমরাহ (১৫ উইকেট)।",
+              "ওয়েস্ট ইন্ডিজ ও মার্কিন যুক্তরাষ্ট্র যৌথভাবে এই বিশ্বকাপ আয়োজন করেছিল; ভারত অপরাজিত থেকে চ্যাম্পিয়ন হয়।",
+              "ফাইনালের পর রোহিত শর্মা, বিরাট কোহলি ও রবীন্দ্র জাদেজা আন্তর্জাতিক টি-২০ ক্রিকেট থেকে অবসর ঘোষণা করেন।",
+            ],
+            staticGkLinkEn: "India has won 2 ODI World Cups (1983 under Kapil Dev, 2011 under M.S. Dhoni) and 2 T20 World Cups (2007, 2024).",
+            staticGkLinkBn: "ভারত ২ বার একদিনের বিশ্বকাপ (১৯৮৩, ২০১১) এবং ২ বার টি-২০ বিশ্বকাপ (২০০৭, ২০২৪) জিতেছে।",
+            examTrapEn: "Trap: Player of the Final was Virat Kohli, whereas Player of the Tournament was Jasprit Bumrah.",
+            examTrapBn: "সতর্কতা: ফাইনালের সেরা বিরাট কোহলি, কিন্তু সমগ্র টুর্নামেন্টের সেরা জসপ্রীত বুমরাহ।",
           },
-          correctOption: "C",
-          explanation: {
-            en: "Gupta Emperor Kumaragupta I (Shakraditya) founded the ancient Nalanda Mahavihara in the 5th century CE.",
-            bn: "গুপ্ত সম্রাট প্রথম কুমারগুপ্ত (শক্রাদিত্য) খ্রিস্টীয় পঞ্চম শতকে প্রাচীন নালন্দা মহাবিহার প্রতিষ্ঠা করেন।",
+          {
+            id: "ca-2026-06-20-2",
+            category: "National & International",
+            headlineEn: "New Campus of Nalanda University Inaugurated at Rajgir (Bihar)",
+            headlineBn: "বিহারের রাজগীরে নালন্দা বিশ্ববিদ্যালয়ের নতুন আন্তর্জাতিক ক্যাম্পাস উদ্বোধন",
+            sourceTag: "PIB · The Hindu Heritage",
+            whyInNewsEn: "A net-zero green campus of the revived Nalanda University was inaugurated near the ancient ruins of Nalanda Mahavihara at Rajgir in Bihar.",
+            whyInNewsBn: "বিহারের রাজগীরে প্রাচীন নালন্দা মহাবিহারের ধ্বংসাবশেষের কাছে নালন্দা বিশ্ববিদ্যালয়ের নতুন 'নেট-জিরো' ক্যাম্পাস উদ্বোধন করা হয়েছে।",
+            examPointsEn: [
+              "Ancient Nalanda Mahavihara was founded in the 5th century CE by Gupta Emperor Kumaragupta I (Shakraditya) and patronized by Harshavardhana and the Pala rulers of Bengal (Dharmapala & Devapala).",
+              "Chinese Buddhist pilgrim Xuanzang (Hiuen Tsang) studied at Nalanda during the reign of Harshavardhana under Abbot Shilabhadra (who hailed from Bengal/Samatata).",
+              "Destroyed around 1193 CE by Turkic military general Bakhtiyar Khilji.",
+              "Modern Nalanda University Act was passed by Parliament in 2010 following the proposal of former President Dr. A.P.J. Abdul Kalam (2006) and the East Asia Summit; Nobel laureate Amartya Sen served as its first Chancellor.",
+            ],
+            examPointsBn: [
+              "প্রাচীন নালন্দা মহাবিহার খ্রিস্টীয় পঞ্চম শতকে গুপ্ত সম্রাট প্রথম কুমারগুপ্ত (শক্রাদিত্য) প্রতিষ্ঠা করেন এবং হর্ষবর্ধন ও বাংলার পাল রাজারা (ধর্মপাল ও দেবপাল) এর পৃষ্ঠপোষকতা করেন।",
+              "চীনা পরিব্রাজক হিউয়েন সাং আচার্য শীলভদ্রের (যিনি বাংলার সমতট অঞ্চলের মানুষ ছিলেন) অধীনে নালন্দায় অধ্যয়ন করেন।",
+              "১১৯৩ খ্রিস্টাব্দ নাগাদ বখতিয়ার খলজি নালন্দা মহাবিহার ধ্বংস করেন।",
+              "প্রাক্তন রাষ্ট্রপতি ড. এ.পি.জে. আবদুল কালামের প্রস্তাবে ২০১০ সালের সংসদের আইনের মাধ্যমে আধুনিক নালন্দা বিশ্ববিদ্যালয় প্রতিষ্ঠিত হয় (প্রথম আচার্য: অমর্ত্য সেন)।",
+            ],
+            staticGkLinkEn: "Ruins of Nalanda Mahavihara were inscribed as a UNESCO World Heritage Site in 2016; Vikramshila University was founded by Pala King Dharmapala.",
+            staticGkLinkBn: "নালন্দা মহাবিহার ২০১৬ সালে ইউনেস্কো বিশ্ব ঐতিহ্য ক্ষেত্রের মর্যাদা পায়; বিক্রমশীলা মহাবিহার প্রতিষ্ঠা করেছিলেন পাল রাজা ধর্মপাল।",
+            examTrapEn: "Trap: Nalanda was founded by Kumaragupta I, whereas Vikramshila and Somapura Mahavihara (Paharpur) were founded by Dharmapala.",
+            examTrapBn: "সতর্কতা: নালন্দা প্রতিষ্ঠা করেন প্রথম কুমারগুপ্ত, কিন্তু বিক্রমশীলা ও সোমপুর মহাবিহার প্রতিষ্ঠা করেন ধর্মপাল।",
           },
-        },
-      ],
-    },
-    {
-      editionDate: "2026-05-18",
-      titleEn: "May 2026 Categorized Capsule — Cyclone Remal (Bay of Bengal), International Booker & RBI Surplus",
-      titleBn: "মে ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — ঘূর্ণিঝড় রেমাল (বঙ্গোপসাগর), ইন্টারন্যাশনাল বুকার ও আরবিআই লভ্যাংশ",
-      summaryEn: "Categorized May 2026 digest covering Cyclone Remal naming & Sundarbans landfall, RBI record dividend transfer under Section 47 of RBI Act, and International Booker Prize.",
-      summaryBn: "মে ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: বঙ্গোপসাগরে ঘূর্ণিঝড় 'রেমাল', আরবিআই-এর রেকর্ড লভ্যাংশ হস্তান্তর এবং আন্তর্জাতিক পুরস্কার।",
-      mnemonicsEn: "[Cyclone Remal = Named by Oman (means 'Sand' in Arabic)] · [Cyclone Dana = Named by Qatar (means 'Generosity/Pearl')] · [RBI Dividend = Section 47 of RBI Act 1934 (Bimal Jalan ECF)]",
-      mnemonicsBn: "[ঘূর্ণিঝড় রেমাল = নামকরণ ওমান (অর্থ 'বালি')] · [ঘূর্ণিঝড় দানা = নামকরণ কাতার] · [আরবিআই লভ্যাংশ = ১৯৩৪ আইনের ৪৭ নং ধারা]",
-      topics: [
-        {
-          id: "ca-2026-05-18-1",
-          category: "West Bengal Special",
-          headlineEn: "Tropical Cyclones in the Bay of Bengal: Cyclone Remal & Cyclone Dana Naming Protocol",
-          headlineBn: "বঙ্গোপসাগরের ক্রান্তীয় ঘূর্ণিঝড়: 'রেমাল' ও 'দানা'-র নামকরণ এবং সুন্দরবন উপকূল",
-          sourceTag: "IMD · WB Disaster Management",
-          whyInNewsEn: "Severe Cyclonic Storm 'Remal' made landfall between Sagar Island (West Bengal) and Khepupara (Bangladesh), followed later in the season by Cyclone 'Dana'.",
-          whyInNewsBn: "প্রবল ঘূর্ণিঝড় 'রেমাল' পশ্চিমবঙ্গের সাগরদ্বীপ ও বাংলাদেশের খেপুপাড়ার মধ্যবর্তী উপকূলে আঘাত হানে।",
-          examPointsEn: [
-            "The name 'Remal' (meaning 'Sand' in Arabic) was contributed by Oman under the WMO/ESCAP Panel on Tropical Cyclones (13 member countries covering the North Indian Ocean).",
-            "Subsequent Cyclone 'Dana' (meaning 'Generosity' or 'Precious Pearl' in Arabic) was named by Qatar, and Cyclone 'Fengal' was named by Saudi Arabia.",
-            "WMO/ESCAP Panel (headquartered in New Delhi at IMD's Regional Specialized Meteorological Centre) includes 13 countries: India, Bangladesh, Maldives, Myanmar, Oman, Pakistan, Sri Lanka, Thailand, Iran, Qatar, Saudi Arabia, UAE, and Yemen.",
-            "Sagar Island lies at the mouth of the Hooghly River estuary in South 24 Parganas district of West Bengal.",
-          ],
-          examPointsBn: [
-            "'রেমাল' (Remal) নামটি দিয়েছে ওমান (আরবি ভাষায় যার অর্থ 'বালি')।",
-            "পরবর্তী ঘূর্ণিঝড় 'দানা' (Dana)-র নামকরণ করেছে কাতার এবং 'ফেঙ্গাল' (Fengal)-এর নামকরণ করেছে সৌদি আরব।",
-            "উত্তর ভারত মহাসাগরের ঘূর্ণিঝড়ের নামকরণ করে WMO/ESCAP প্যানেলের ১৩টি সদস্য দেশ (আঞ্চলিক কেন্দ্র: IMD, নতুন দিল্লি)।",
-            "সাগরদ্বীপ পশ্চিমবঙ্গের দক্ষিণ ২৪ পরগণা জেলায় হুগলি নদীর মোহনায় অবস্থিত।",
-          ],
-          staticGkLinkEn: "Earlier landmark Bay of Bengal cyclones hitting West Bengal: Aila (May 2009), Bulbul (Nov 2019), Amphan (May 2020 — named by Thailand), and Yaas (May 2021 — named by Oman).",
-          staticGkLinkBn: "পশ্চিমবঙ্গে আঘাত হানা পূর্ববর্তী ঘূর্ণিঝড়: আয়লা (২০০৯), বুলবুল (২০১৯), আমফান (২০২০ — থাইল্যান্ড নামকরণ করে) এবং ইয়াস (২০২১ — ওমান নামকরণ করে)।",
-          examTrapEn: "Trap: Remal was named by Oman, Dana by Qatar, and Amphan by Thailand.",
-          examTrapBn: "সতর্কতা: 'রেমাল' নামটি দিয়েছে ওমান, 'দানা' দিয়েছে কাতার এবং 'আমফান' দিয়েছিল থাইল্যান্ড।",
-        },
-      ],
-      mcqs: [
-        {
-          id: "mcq-2026-05-18-1",
-          category: "West Bengal Special",
-          stem: {
-            en: "Which country gave the name 'Remal' (meaning 'Sand' in Arabic) to the severe cyclonic storm that struck the West Bengal–Bangladesh Sundarbans coast?",
-            bn: "পশ্চিমবঙ্গ ও বাংলাদেশের সুন্দরবন উপকূলে আঘাত হানা ঘূর্ণিঝড় 'রেমাল' (যার আরবি অর্থ 'বালি')-এর নামকরণ করেছে কোন দেশ?",
+        ],
+        mcqs: [
+          {
+            id: "mcq-2026-06-20-1",
+            category: "National & International",
+            stem: {
+              en: "Which ancient Gupta ruler founded the Nalanda Mahavihara in the 5th century CE?",
+              bn: "খ্রিস্টীয় পঞ্চম শতকে কোন গুপ্ত সম্রাট প্রাচীন নালন্দা মহাবিহার প্রতিষ্ঠা করেছিলেন?",
+            },
+            options: {
+              A: { en: "Samudragupta", bn: "সমুদ্রগুপ্ত" },
+              B: { en: "Chandragupta II", bn: "দ্বিতীয় চন্দ্রগুপ্ত" },
+              C: { en: "Kumaragupta I", bn: "প্রথম কুমারগুপ্ত" },
+              D: { en: "Skandagupta", bn: "স্কন্দগুপ্ত" },
+            },
+            correctOption: "C",
+            explanation: {
+              en: "Gupta Emperor Kumaragupta I (Shakraditya) founded the ancient Nalanda Mahavihara in the 5th century CE.",
+              bn: "গুপ্ত সম্রাট প্রথম কুমারগুপ্ত (শক্রাদিত্য) খ্রিস্টীয় পঞ্চম শতকে প্রাচীন নালন্দা মহাবিহার প্রতিষ্ঠা করেন।",
+            },
           },
-          options: {
-            A: { en: "Qatar", bn: "কাতার" },
-            B: { en: "Oman", bn: "ওমান" },
-            C: { en: "Thailand", bn: "থাইল্যান্ড" },
-            D: { en: "UAE", bn: "সংযুক্ত আরব আমিরশাহী" },
+        ],
+      },
+      {
+        editionDate: "2026-05-18",
+        titleEn: "May 2026 Categorized Capsule — Cyclone Remal (Bay of Bengal), International Booker & RBI Surplus",
+        titleBn: "মে ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — ঘূর্ণিঝড় রেমাল (বঙ্গোপসাগর), ইন্টারন্যাশনাল বুকার ও আরবিআই লভ্যাংশ",
+        summaryEn: "Categorized May 2026 digest covering Cyclone Remal naming & Sundarbans landfall, RBI record dividend transfer under Section 47 of RBI Act, and International Booker Prize.",
+        summaryBn: "মে ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: বঙ্গোপসাগরে ঘূর্ণিঝড় 'রেমাল', আরবিআই-এর রেকর্ড লভ্যাংশ হস্তান্তর এবং আন্তর্জাতিক পুরস্কার।",
+        mnemonicsEn: "[Cyclone Remal = Named by Oman (means 'Sand' in Arabic)] · [Cyclone Dana = Named by Qatar (means 'Generosity/Pearl')] · [RBI Dividend = Section 47 of RBI Act 1934 (Bimal Jalan ECF)]",
+        mnemonicsBn: "[ঘূর্ণিঝড় রেমাল = নামকরণ ওমান (অর্থ 'বালি')] · [ঘূর্ণিঝড় দানা = নামকরণ কাতার] · [আরবিআই লভ্যাংশ = ১৯৩৪ আইনের ৪৭ নং ধারা]",
+        topics: [
+          {
+            id: "ca-2026-05-18-1",
+            category: "West Bengal Special",
+            headlineEn: "Tropical Cyclones in the Bay of Bengal: Cyclone Remal & Cyclone Dana Naming Protocol",
+            headlineBn: "বঙ্গোপসাগরের ক্রান্তীয় ঘূর্ণিঝড়: 'রেমাল' ও 'দানা'-র নামকরণ এবং সুন্দরবন উপকূল",
+            sourceTag: "IMD · WB Disaster Management",
+            whyInNewsEn: "Severe Cyclonic Storm 'Remal' made landfall between Sagar Island (West Bengal) and Khepupara (Bangladesh), followed later in the season by Cyclone 'Dana'.",
+            whyInNewsBn: "প্রবল ঘূর্ণিঝড় 'রেমাল' পশ্চিমবঙ্গের সাগরদ্বীপ ও বাংলাদেশের খেপুপাড়ার মধ্যবর্তী উপকূলে আঘাত হানে।",
+            examPointsEn: [
+              "The name 'Remal' (meaning 'Sand' in Arabic) was contributed by Oman under the WMO/ESCAP Panel on Tropical Cyclones (13 member countries covering the North Indian Ocean).",
+              "Subsequent Cyclone 'Dana' (meaning 'Generosity' or 'Precious Pearl' in Arabic) was named by Qatar, and Cyclone 'Fengal' was named by Saudi Arabia.",
+              "WMO/ESCAP Panel (headquartered in New Delhi at IMD's Regional Specialized Meteorological Centre) includes 13 countries: India, Bangladesh, Maldives, Myanmar, Oman, Pakistan, Sri Lanka, Thailand, Iran, Qatar, Saudi Arabia, UAE, and Yemen.",
+              "Sagar Island lies at the mouth of the Hooghly River estuary in South 24 Parganas district of West Bengal.",
+            ],
+            examPointsBn: [
+              "'রেমাল' (Remal) নামটি দিয়েছে ওমান (আরবি ভাষায় যার অর্থ 'বালি')।",
+              "পরবর্তী ঘূর্ণিঝড় 'দানা' (Dana)-র নামকরণ করেছে কাতার এবং 'ফেঙ্গাল' (Fengal)-এর নামকরণ করেছে সৌদি আরব।",
+              "উত্তর ভারত মহাসাগরের ঘূর্ণিঝড়ের নামকরণ করে WMO/ESCAP প্যানেলের ১৩টি সদস্য দেশ (আঞ্চলিক কেন্দ্র: IMD, নতুন দিল্লি)।",
+              "সাগরদ্বীপ পশ্চিমবঙ্গের দক্ষিণ ২৪ পরগণা জেলায় হুগলি নদীর মোহনায় অবস্থিত।",
+            ],
+            staticGkLinkEn: "Earlier landmark Bay of Bengal cyclones hitting West Bengal: Aila (May 2009), Bulbul (Nov 2019), Amphan (May 2020 — named by Thailand), and Yaas (May 2021 — named by Oman).",
+            staticGkLinkBn: "পশ্চিমবঙ্গে আঘাত হানা পূর্ববর্তী ঘূর্ণিঝড়: আয়লা (২০০৯), বুলবুল (২০১৯), আমফান (২০২০ — থাইল্যান্ড নামকরণ করে) এবং ইয়াস (২০২১ — ওমান নামকরণ করে)।",
+            examTrapEn: "Trap: Remal was named by Oman, Dana by Qatar, and Amphan by Thailand.",
+            examTrapBn: "সতর্কতা: 'রেমাল' নামটি দিয়েছে ওমান, 'দানা' দিয়েছে কাতার এবং 'আমফান' দিয়েছিল থাইল্যান্ড।",
           },
-          correctOption: "B",
-          explanation: {
-            en: "Oman suggested the name 'Remal' (meaning sand in Arabic), while Qatar suggested the name 'Dana'.",
-            bn: "ওমান 'রেমাল' নামটি প্রস্তাব করেছিল (আর 'দানা' নামটি দিয়েছে কাতার)।",
+        ],
+        mcqs: [
+          {
+            id: "mcq-2026-05-18-1",
+            category: "West Bengal Special",
+            stem: {
+              en: "Which country gave the name 'Remal' (meaning 'Sand' in Arabic) to the severe cyclonic storm that struck the West Bengal–Bangladesh Sundarbans coast?",
+              bn: "পশ্চিমবঙ্গ ও বাংলাদেশের সুন্দরবন উপকূলে আঘাত হানা ঘূর্ণিঝড় 'রেমাল' (যার আরবি অর্থ 'বালি')-এর নামকরণ করেছে কোন দেশ?",
+            },
+            options: {
+              A: { en: "Qatar", bn: "কাতার" },
+              B: { en: "Oman", bn: "ওমান" },
+              C: { en: "Thailand", bn: "থাইল্যান্ড" },
+              D: { en: "UAE", bn: "সংযুক্ত আরব আমিরশাহী" },
+            },
+            correctOption: "B",
+            explanation: {
+              en: "Oman suggested the name 'Remal' (meaning sand in Arabic), while Qatar suggested the name 'Dana'.",
+              bn: "ওমান 'রেমাল' নামটি প্রস্তাব করেছিল (আর 'দানা' নামটি দিয়েছে কাতার)।",
+            },
           },
-        },
-      ],
-    },
-    {
-      editionDate: "2026-04-16",
-      titleEn: "April 2026 Categorized Capsule — 18-Year Old Gukesh D Wins Candidates Tournament & Shompen Tribe",
-      titleBn: "এপ্রিল ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — ডি. গুকেশের ক্যান্ডিডেটস দাবা জয় ও শোম্পেন জনজাতি",
-      summaryEn: "Categorized April 2026 digest covering D. Gukesh becoming the youngest World Chess Championship Challenger in history and Great Nicobar's Shompen PVTG voting for the first time.",
-      summaryBn: "এপ্রিল ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: বিশ্বের সর্বকনিষ্ঠ দাবাড়ু হিসেবে ডি. গুকেশের ক্যান্ডিডেটস টুর্নামেন্ট জয় এবং গ্রেট নিকোবরের শোম্পেন জনজাতি।",
-      mnemonicsEn: "[D. Gukesh = Youngest FIDE Candidates Winner (Toronto) & 18th World Chess Champion] · [Shompen Tribe = Great Nicobar PVTG] · [WB PVTGs = Birhor, Lodha, Toto (3 PVTGs in WB)]",
-      mnemonicsBn: "[ডি. গুকেশ = সর্বকনিষ্ঠ ক্যান্ডিডেটস জয়ী ও বিশ্ব দাবা চ্যাম্পিয়ন] · [শোম্পেন জনজাতি = গ্রেট নিকোবর] · [পশ্চিমবঙ্গের ৩টি PVTG = বিরহোড়, লোধা ও টোটো]",
-      topics: [
-        {
-          id: "ca-2026-04-16-1",
-          category: "Environment & GI Tags",
-          headlineEn: "Shompen Tribe of Great Nicobar & Particularly Vulnerable Tribal Groups (PVTGs) in West Bengal",
-          headlineBn: "গ্রেট নিকোবরের 'শোম্পেন' জনজাতি এবং পশ্চিমবঙ্গের ৩টি বিশেষভাবে বিপন্ন জনজাতি (PVTGs)",
-          sourceTag: "The Hindu · Ministry of Tribal Affairs",
-          whyInNewsEn: "Members of the Shompen tribe, a Particularly Vulnerable Tribal Group (PVTG) of Great Nicobar Island, exercised their voting franchise for the first time in a Lok Sabha election.",
-          whyInNewsBn: "আন্দামান ও নিকোবর দ্বীপপুঞ্জের গ্রেট নিকোবরের 'শোম্পেন' (Shompen) জনজাতির মানুষ প্রথমবার লোকসভা নির্বাচনে ভোটাধিকার প্রয়োগ করেছেন।",
-          examPointsEn: [
-            "India has 75 Particularly Vulnerable Tribal Groups (PVTGs) across 18 states and the UT of Andaman & Nicobar Islands (originally created as 'Primitive Tribal Groups' on the Dhebar Commission's recommendation in 1973).",
-            "5 PVTGs of Andaman & Nicobar Islands: Great Andamanese, Jarawa, Onge, Sentinelese (North Sentinel Island), and Shompen (Great Nicobar — Mongoloid group).",
-            "West Bengal has exactly 3 PVTGs: Birhor (Purulia), Lodha (Paschim Medinipur & Jhargram), and Toto (Totopara in Alipurduar district).",
-            "PM-JANMAN ('Pradhan Mantri Janjati Adivasi Nyaya Maha Abhiyan') was launched on Janjatiya Gaurav Divas (15 November, Birsa Munda's birth anniversary) for the socio-economic saturation of all 75 PVTGs.",
-          ],
-          examPointsBn: [
-            "ভারতে মোট ৭৫টি বিশেষভাবে বিপন্ন জনজাতি (PVTGs) রয়েছে (১৯৭৩ সালের ধেবর কমিশনের সুপারিশে এটি চিহ্নিত করা হয়); ওড়িশায় সর্বাধিক ১৩টি PVTG রয়েছে।",
-            "আন্দামান ও নিকোবরের ৫টি PVTG হলো: গ্রেট আন্দামানিজ, জারোয়া, ওঙ্গে, সেন্টিনেলিজ এবং শোম্পেন (গ্রেট নিকোবর)।",
-            "পশ্চিমবঙ্গে মোট ৩টি PVTG রয়েছে: বিরহোড় (পুরুলিয়া), লোধা (পশ্চিম মেদিনীপুর ও ঝাড়গ্রাম) এবং টোটো (আলিপুরদুয়ার জেলার টোটোপাড়া)।",
-            "ভগবান বিরসা মুন্ডার জন্মজয়ন্তীতে (১৫ নভেম্বর, জনজাতীয় গৌরব দিবস) ৭৫টি PVTG-র উন্নয়নের জন্য 'PM-JANMAN' প্রকল্প চালু করা হয়।",
-          ],
-          staticGkLinkEn: "Santhal is the largest Scheduled Tribe population in West Bengal, followed by Oraon, Munda, and Bhumij.",
-          staticGkLinkBn: "পশ্চিমবঙ্গের বৃহত্তম তপশিলি উপজাতি হলো সাঁওতাল (Santhal), এরপর ওঁরাও, মুন্ডা ও ভূমিজ।",
-          examTrapEn: "Trap: West Bengal has 3 PVTGs (Birhor, Lodha, Toto) — Santhal is the largest tribe in WB, NOT a PVTG.",
-          examTrapBn: "সতর্কতা: পশ্চিমবঙ্গের ৩টি PVTG হলো বিরহোড়, লোধা ও টোটো (সাঁওতাল পশ্চিমবঙ্গের বৃহত্তম উপজাতি হলেও PVTG নয়)।",
-        },
-      ],
-      mcqs: [
-        {
-          id: "mcq-2026-04-16-1",
-          category: "West Bengal Special",
-          stem: {
-            en: "Which of the following represents the exact set of three Particularly Vulnerable Tribal Groups (PVTGs) officially recognized in West Bengal?",
-            bn: "নিচের কোনটি পশ্চিমবঙ্গে সরকারিভাবে স্বীকৃত তিনটি 'বিশেষভাবে বিপন্ন জনজাতি' (PVTGs)-র সঠিক তালিকা?",
+        ],
+      },
+      {
+        editionDate: "2026-04-16",
+        titleEn: "April 2026 Categorized Capsule — 18-Year Old Gukesh D Wins Candidates Tournament & Shompen Tribe",
+        titleBn: "এপ্রিল ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — ডি. গুকেশের ক্যান্ডিডেটস দাবা জয় ও শোম্পেন জনজাতি",
+        summaryEn: "Categorized April 2026 digest covering D. Gukesh becoming the youngest World Chess Championship Challenger in history and Great Nicobar's Shompen PVTG voting for the first time.",
+        summaryBn: "এপ্রিল ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: বিশ্বের সর্বকনিষ্ঠ দাবাড়ু হিসেবে ডি. গুকেশের ক্যান্ডিডেটস টুর্নামেন্ট জয় এবং গ্রেট নিকোবরের শোম্পেন জনজাতি।",
+        mnemonicsEn: "[D. Gukesh = Youngest FIDE Candidates Winner (Toronto) & 18th World Chess Champion] · [Shompen Tribe = Great Nicobar PVTG] · [WB PVTGs = Birhor, Lodha, Toto (3 PVTGs in WB)]",
+        mnemonicsBn: "[ডি. গুকেশ = সর্বকনিষ্ঠ ক্যান্ডিডেটস জয়ী ও বিশ্ব দাবা চ্যাম্পিয়ন] · [শোম্পেন জনজাতি = গ্রেট নিকোবর] · [পশ্চিমবঙ্গের ৩টি PVTG = বিরহোড়, লোধা ও টোটো]",
+        topics: [
+          {
+            id: "ca-2026-04-16-1",
+            category: "Environment & GI Tags",
+            headlineEn: "Shompen Tribe of Great Nicobar & Particularly Vulnerable Tribal Groups (PVTGs) in West Bengal",
+            headlineBn: "গ্রেট নিকোবরের 'শোম্পেন' জনজাতি এবং পশ্চিমবঙ্গের ৩টি বিশেষভাবে বিপন্ন জনজাতি (PVTGs)",
+            sourceTag: "The Hindu · Ministry of Tribal Affairs",
+            whyInNewsEn: "Members of the Shompen tribe, a Particularly Vulnerable Tribal Group (PVTG) of Great Nicobar Island, exercised their voting franchise for the first time in a Lok Sabha election.",
+            whyInNewsBn: "আন্দামান ও নিকোবর দ্বীপপুঞ্জের গ্রেট নিকোবরের 'শোম্পেন' (Shompen) জনজাতির মানুষ প্রথমবার লোকসভা নির্বাচনে ভোটাধিকার প্রয়োগ করেছেন।",
+            examPointsEn: [
+              "India has 75 Particularly Vulnerable Tribal Groups (PVTGs) across 18 states and the UT of Andaman & Nicobar Islands (originally created as 'Primitive Tribal Groups' on the Dhebar Commission's recommendation in 1973).",
+              "5 PVTGs of Andaman & Nicobar Islands: Great Andamanese, Jarawa, Onge, Sentinelese (North Sentinel Island), and Shompen (Great Nicobar — Mongoloid group).",
+              "West Bengal has exactly 3 PVTGs: Birhor (Purulia), Lodha (Paschim Medinipur & Jhargram), and Toto (Totopara in Alipurduar district).",
+              "PM-JANMAN ('Pradhan Mantri Janjati Adivasi Nyaya Maha Abhiyan') was launched on Janjatiya Gaurav Divas (15 November, Birsa Munda's birth anniversary) for the socio-economic saturation of all 75 PVTGs.",
+            ],
+            examPointsBn: [
+              "ভারতে মোট ৭৫টি বিশেষভাবে বিপন্ন জনজাতি (PVTGs) রয়েছে (১৯৭৩ সালের ধেবর কমিশনের সুপারিশে এটি চিহ্নিত করা হয়); ওড়িশায় সর্বাধিক ১৩টি PVTG রয়েছে।",
+              "আন্দামান ও নিকোবরের ৫টি PVTG হলো: গ্রেট আন্দামানিজ, জারোয়া, ওঙ্গে, সেন্টিনেলিজ এবং শোম্পেন (গ্রেট নিকোবর)।",
+              "পশ্চিমবঙ্গে মোট ৩টি PVTG রয়েছে: বিরহোড় (পুরুলিয়া), লোধা (পশ্চিম মেদিনীপুর ও ঝাড়গ্রাম) এবং টোটো (আলিপুরদুয়ার জেলার টোটোপাড়া)।",
+              "ভগবান বিরসা মুন্ডার জন্মজয়ন্তীতে (১৫ নভেম্বর, জনজাতীয় গৌরব দিবস) ৭৫টি PVTG-র উন্নয়নের জন্য 'PM-JANMAN' প্রকল্প চালু করা হয়।",
+            ],
+            staticGkLinkEn: "Santhal is the largest Scheduled Tribe population in West Bengal, followed by Oraon, Munda, and Bhumij.",
+            staticGkLinkBn: "পশ্চিমবঙ্গের বৃহত্তম তপশিলি উপজাতি হলো সাঁওতাল (Santhal), এরপর ওঁরাও, মুন্ডা ও ভূমিজ।",
+            examTrapEn: "Trap: West Bengal has 3 PVTGs (Birhor, Lodha, Toto) — Santhal is the largest tribe in WB, NOT a PVTG.",
+            examTrapBn: "সতর্কতা: পশ্চিমবঙ্গের ৩টি PVTG হলো বিরহোড়, লোধা ও টোটো (সাঁওতাল পশ্চিমবঙ্গের বৃহত্তম উপজাতি হলেও PVTG নয়)।",
           },
-          options: {
-            A: { en: "Santhal, Oraon, Munda", bn: "সাঁওতাল, ওঁরাও, মুন্ডা" },
-            B: { en: "Birhor, Lodha, Toto", bn: "বিরহোড়, লোধা, টোটো" },
-            C: { en: "Lepcha, Bhutia, Mech", bn: "লেপচা, ভুটিয়া, মেচ" },
-            D: { en: "Kora, Mahali, Bhumij", bn: "কোড়া, মাহালি, ভূমিজ" },
+        ],
+        mcqs: [
+          {
+            id: "mcq-2026-04-16-1",
+            category: "West Bengal Special",
+            stem: {
+              en: "Which of the following represents the exact set of three Particularly Vulnerable Tribal Groups (PVTGs) officially recognized in West Bengal?",
+              bn: "নিচের কোনটি পশ্চিমবঙ্গে সরকারিভাবে স্বীকৃত তিনটি 'বিশেষভাবে বিপন্ন জনজাতি' (PVTGs)-র সঠিক তালিকা?",
+            },
+            options: {
+              A: { en: "Santhal, Oraon, Munda", bn: "সাঁওতাল, ওঁরাও, মুন্ডা" },
+              B: { en: "Birhor, Lodha, Toto", bn: "বিরহোড়, লোধা, টোটো" },
+              C: { en: "Lepcha, Bhutia, Mech", bn: "লেপচা, ভুটিয়া, মেচ" },
+              D: { en: "Kora, Mahali, Bhumij", bn: "কোড়া, মাহালি, ভূমিজ" },
+            },
+            correctOption: "B",
+            explanation: {
+              en: "West Bengal has 3 PVTGs: Birhor (Purulia), Lodha (Jhargram/Medinipur), and Toto (Totopara, Alipurduar).",
+              bn: "পশ্চিমবঙ্গের ৩টি PVTG হলো বিরহোড়, লোধা এবং টোটো।",
+            },
           },
-          correctOption: "B",
-          explanation: {
-            en: "West Bengal has 3 PVTGs: Birhor (Purulia), Lodha (Jhargram/Medinipur), and Toto (Totopara, Alipurduar).",
-            bn: "পশ্চিমবঙ্গের ৩টি PVTG হলো বিরহোড়, লোধা এবং টোটো।",
+        ],
+      },
+      {
+        editionDate: "2026-03-19",
+        titleEn: "March 2026 Categorized Capsule — Agni-5 MIRV ('Mission Divyastra'), CAA Rules & CEC Appointment",
+        titleBn: "মার্চ ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — অগ্নি-৫ MIRV ('মিশন দিব্যাস্ত্র') এবং নির্বাচন কমিশনার নিয়োগ আইন",
+        summaryEn: "Categorized March 2026 digest covering DRDO's Mission Divyastra (Agni-5 with MIRV technology), CEC and Other Election Commissioners Act, and Pritzker Architecture Prize.",
+        summaryBn: "মার্চ ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: ডিআরডিও-র 'মিশন দিব্যাস্ত্র' (Agni-5 MIRV) এবং মুখ্য নির্বাচন কমিশনার নিয়োগ কমিটি।",
+        mnemonicsEn: "[Mission Divyastra = Agni-5 MIRV (Project Director: Sheena Rani)] · [Article 324 = Election Commission (Selection Panel: PM + Union Cabinet Minister + LoP in Lok Sabha)]",
+        mnemonicsBn: "[মিশন দিব্যাস্ত্র = অগ্নি-৫ MIRV প্রযুক্তি] · [ধারা ৩২৪ = নির্বাচন কমিশন (নিয়োগ কমিটি: প্রধানমন্ত্রী + কেন্দ্রীয় মন্ত্রী + লোকসভার বিরোধী দলনেতা)]",
+        topics: [
+          {
+            id: "ca-2026-03-19-1",
+            category: "Defence & Military Exercises",
+            headlineEn: "Mission Divyastra: First Flight Test of Indigenous Agni-5 Missile with MIRV Technology",
+            headlineBn: "মিশন দিব্যাস্ত্র: দেশীয় প্রযুক্তিতে তৈরি MIRV সুবিধাসম্পন্ন 'অগ্নি-৫' ক্ষেপণাস্ত্রের সফল পরীক্ষা",
+            sourceTag: "PIB Defence · DRDO",
+            whyInNewsEn: "DRDO successfully conducted 'Mission Divyastra', the first flight test of the indigenously developed Agni-5 Intercontinental Ballistic Missile equipped with MIRV technology from APJ Abdul Kalam Island (Odisha).",
+            whyInNewsBn: "ওড়িশার এ.পি.জে. আবদুল কালাম দ্বীপ থেকে DRDO 'মিশন দিব্যাস্ত্র'-এর অধীনে MIRV প্রযুক্তিসম্পন্ন অগ্নি-৫ ক্ষেপণাস্ত্রের সফল পরীক্ষা চালিয়েছে।",
+            examPointsEn: [
+              "MIRV stands for 'Multiple Independently Targetable Re-entry Vehicle' — allows a single missile to carry multiple nuclear warheads aimed at different targets hundreds of kilometres apart.",
+              "Agni-5 is a 3-stage, solid-fuelled surface-to-surface Intercontinental Ballistic Missile (ICBM) with a strike range exceeding 5,000 km.",
+              "Project Director of Mission Divyastra at DRDO is woman scientist Sheena Rani (often compared to 'Agni Putri' Tessy Thomas).",
+              "Integrated Guided Missile Development Programme (IGMDP) was conceived by Dr. A.P.J. Abdul Kalam in 1983 and developed 5 missiles: Prithvi, Agni, Trishul, Akash, and Nag (PATNA).",
+            ],
+            examPointsBn: [
+              "MIRV-এর পূর্ণরূপ 'Multiple Independently Targetable Re-entry Vehicle'—এর সাহায্যে একটিমাত্র ক্ষেপণাস্ত্র দিয়েই একাধিক লক্ষ্যবস্তুতে আলাদা পরমাণু ওয়ারহেড নিক্ষেপ করা যায়।",
+              "অগ্নি-৫ হলো ৩-পর্যায়ের কঠিন জ্বালানি চালিত সারফেস-টু-সারফেস ব্যালিস্টিক মিসাইল, যার পাল্লা ৫,০০০ কিমির বেশি।",
+              "মিশন দিব্যাস্ত্রের প্রজেক্ট ডিরেক্টর হলেন ডিআরডিও-র মহিলা বিজ্ঞানী শীনা রানী (Sheena Rani)।",
+              "ড. এ.পি.জে. আবদুল কালামের নেতৃত্বে ১৯৮৩ সালে শুরু হওয়া IGMDP প্রকল্পের ৫টি ক্ষেপণাস্ত্র হলো: পৃথ্বী, অগ্নি, ত্রিশূল, আকাশ এবং নাগ (PATNA)।",
+            ],
+            staticGkLinkEn: "Wheeler Island off the coast of Odisha (Bhadrak district) was renamed Dr. APJ Abdul Kalam Island in September 2015.",
+            staticGkLinkBn: "ওড়িশা উপকূলের হুইলার দ্বীপের নাম ২০১৫ সালে পরিবর্তন করে ড. এ.পি.জে. আবদুল কালাম দ্বীপ রাখা হয়।",
+            examTrapEn: "Trap: BrahMos is a supersonic CRUISE missile (India-Russia JV), whereas Agni-5 is a surface-to-surface BALLISTIC missile.",
+            examTrapBn: "সতর্কতা: ব্রহ্মোস একটি সুপারসনিক ক্রুজ মিসাইল, কিন্তু অগ্নি-৫ একটি ব্যালিস্টিক মিসাইল।",
           },
-        },
-      ],
-    },
-    {
-      editionDate: "2026-03-19",
-      titleEn: "March 2026 Categorized Capsule — Agni-5 MIRV ('Mission Divyastra'), CAA Rules & CEC Appointment",
-      titleBn: "মার্চ ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — অগ্নি-৫ MIRV ('মিশন দিব্যাস্ত্র') এবং নির্বাচন কমিশনার নিয়োগ আইন",
-      summaryEn: "Categorized March 2026 digest covering DRDO's Mission Divyastra (Agni-5 with MIRV technology), CEC and Other Election Commissioners Act, and Pritzker Architecture Prize.",
-      summaryBn: "মার্চ ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: ডিআরডিও-র 'মিশন দিব্যাস্ত্র' (Agni-5 MIRV) এবং মুখ্য নির্বাচন কমিশনার নিয়োগ কমিটি।",
-      mnemonicsEn: "[Mission Divyastra = Agni-5 MIRV (Project Director: Sheena Rani)] · [Article 324 = Election Commission (Selection Panel: PM + Union Cabinet Minister + LoP in Lok Sabha)]",
-      mnemonicsBn: "[মিশন দিব্যাস্ত্র = অগ্নি-৫ MIRV প্রযুক্তি] · [ধারা ৩২৪ = নির্বাচন কমিশন (নিয়োগ কমিটি: প্রধানমন্ত্রী + কেন্দ্রীয় মন্ত্রী + লোকসভার বিরোধী দলনেতা)]",
-      topics: [
-        {
-          id: "ca-2026-03-19-1",
-          category: "Defence & Military Exercises",
-          headlineEn: "Mission Divyastra: First Flight Test of Indigenous Agni-5 Missile with MIRV Technology",
-          headlineBn: "মিশন দিব্যাস্ত্র: দেশীয় প্রযুক্তিতে তৈরি MIRV সুবিধাসম্পন্ন 'অগ্নি-৫' ক্ষেপণাস্ত্রের সফল পরীক্ষা",
-          sourceTag: "PIB Defence · DRDO",
-          whyInNewsEn: "DRDO successfully conducted 'Mission Divyastra', the first flight test of the indigenously developed Agni-5 Intercontinental Ballistic Missile equipped with MIRV technology from APJ Abdul Kalam Island (Odisha).",
-          whyInNewsBn: "ওড়িশার এ.পি.জে. আবদুল কালাম দ্বীপ থেকে DRDO 'মিশন দিব্যাস্ত্র'-এর অধীনে MIRV প্রযুক্তিসম্পন্ন অগ্নি-৫ ক্ষেপণাস্ত্রের সফল পরীক্ষা চালিয়েছে।",
-          examPointsEn: [
-            "MIRV stands for 'Multiple Independently Targetable Re-entry Vehicle' — allows a single missile to carry multiple nuclear warheads aimed at different targets hundreds of kilometres apart.",
-            "Agni-5 is a 3-stage, solid-fuelled surface-to-surface Intercontinental Ballistic Missile (ICBM) with a strike range exceeding 5,000 km.",
-            "Project Director of Mission Divyastra at DRDO is woman scientist Sheena Rani (often compared to 'Agni Putri' Tessy Thomas).",
-            "Integrated Guided Missile Development Programme (IGMDP) was conceived by Dr. A.P.J. Abdul Kalam in 1983 and developed 5 missiles: Prithvi, Agni, Trishul, Akash, and Nag (PATNA).",
-          ],
-          examPointsBn: [
-            "MIRV-এর পূর্ণরূপ 'Multiple Independently Targetable Re-entry Vehicle'—এর সাহায্যে একটিমাত্র ক্ষেপণাস্ত্র দিয়েই একাধিক লক্ষ্যবস্তুতে আলাদা পরমাণু ওয়ারহেড নিক্ষেপ করা যায়।",
-            "অগ্নি-৫ হলো ৩-পর্যায়ের কঠিন জ্বালানি চালিত সারফেস-টু-সারফেস ব্যালিস্টিক মিসাইল, যার পাল্লা ৫,০০০ কিমির বেশি।",
-            "মিশন দিব্যাস্ত্রের প্রজেক্ট ডিরেক্টর হলেন ডিআরডিও-র মহিলা বিজ্ঞানী শীনা রানী (Sheena Rani)।",
-            "ড. এ.পি.জে. আবদুল কালামের নেতৃত্বে ১৯৮৩ সালে শুরু হওয়া IGMDP প্রকল্পের ৫টি ক্ষেপণাস্ত্র হলো: পৃথ্বী, অগ্নি, ত্রিশূল, আকাশ এবং নাগ (PATNA)।",
-          ],
-          staticGkLinkEn: "Wheeler Island off the coast of Odisha (Bhadrak district) was renamed Dr. APJ Abdul Kalam Island in September 2015.",
-          staticGkLinkBn: "ওড়িশা উপকূলের হুইলার দ্বীপের নাম ২০১৫ সালে পরিবর্তন করে ড. এ.পি.জে. আবদুল কালাম দ্বীপ রাখা হয়।",
-          examTrapEn: "Trap: BrahMos is a supersonic CRUISE missile (India-Russia JV), whereas Agni-5 is a surface-to-surface BALLISTIC missile.",
-          examTrapBn: "সতর্কতা: ব্রহ্মোস একটি সুপারসনিক ক্রুজ মিসাইল, কিন্তু অগ্নি-৫ একটি ব্যালিস্টিক মিসাইল।",
-        },
-      ],
-      mcqs: [
-        {
-          id: "mcq-2026-03-19-1",
-          category: "Defence & Military Exercises",
-          stem: {
-            en: "What was the codename of DRDO's first flight test of the Agni-5 missile equipped with Multiple Independently Targetable Re-entry Vehicle (MIRV) technology?",
-            bn: "MIRV প্রযুক্তিসম্পন্ন অগ্নি-৫ ক্ষেপণাস্ত্রের প্রথম সফল পরীক্ষার জন্য DRDO-র অভিযানের নাম কী ছিল?",
+        ],
+        mcqs: [
+          {
+            id: "mcq-2026-03-19-1",
+            category: "Defence & Military Exercises",
+            stem: {
+              en: "What was the codename of DRDO's first flight test of the Agni-5 missile equipped with Multiple Independently Targetable Re-entry Vehicle (MIRV) technology?",
+              bn: "MIRV প্রযুক্তিসম্পন্ন অগ্নি-৫ ক্ষেপণাস্ত্রের প্রথম সফল পরীক্ষার জন্য DRDO-র অভিযানের নাম কী ছিল?",
+            },
+            options: {
+              A: { en: "Mission Shakti", bn: "মিশন শক্তি" },
+              B: { en: "Mission Divyastra", bn: "মিশন দিব্যাস্ত্র" },
+              C: { en: "Operation Sudarshan", bn: "অপারেশন সুদর্শন" },
+              D: { en: "Project Kusha", bn: "প্রজেক্ট কুশ" },
+            },
+            correctOption: "B",
+            explanation: {
+              en: "Mission Divyastra was the codename for DRDO's first flight test of the Agni-5 ballistic missile equipped with MIRV technology.",
+              bn: "MIRV প্রযুক্তিসম্পন্ন অগ্নি-৫ ক্ষেপণাস্ত্রের পরীক্ষার নাম ছিল 'মিশন দিব্যাস্ত্র' (Mission Shakti ছিল ২০১৯ সালের অ্যান্টি-স্যাটেলাইট পরীক্ষা)।",
+            },
           },
-          options: {
-            A: { en: "Mission Shakti", bn: "মিশন শক্তি" },
-            B: { en: "Mission Divyastra", bn: "মিশন দিব্যাস্ত্র" },
-            C: { en: "Operation Sudarshan", bn: "অপারেশন সুদর্শন" },
-            D: { en: "Project Kusha", bn: "প্রজেক্ট কুশ" },
+        ],
+      },
+      {
+        editionDate: "2026-02-24",
+        titleEn: "February 2026 Categorized Capsule — Five Bharat Ratna Conferred & Lokpal Appointment",
+        titleBn: "ফেব্রুয়ারি ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — ৫ জন বিশিষ্ট ব্যক্তিত্বকে ভারতরত্ন প্রদান ও লোকপাল নিয়োগ",
+        summaryEn: "Categorized February 2026 digest covering Bharat Ratna conferred on Karpoori Thakur, L.K. Advani, P.V. Narasimha Rao, Chaudhary Charan Singh, and Dr. M.S. Swaminathan, plus Justice A.M. Khanwilkar appointed Chairperson of Lokpal.",
+        summaryBn: "ফেব্রুয়ারি ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: ড. এম. এস. স্বামীনাথন ও কর্পূরী ঠাকুর সহ ৫ জনকে ভারতরত্ন সম্মান এবং বিচারপতি এ. এম. খানউইলকরকে লোকপাল নিয়োগ।",
+        mnemonicsEn: "[5 Bharat Ratnas = Karpoori Thakur, L.K. Advani, P.V. Narasimha Rao, Charan Singh, M.S. Swaminathan (Total Laureates = 53)] · [2nd Lokpal Chairperson = Justice A.M. Khanwilkar (1st = Justice Pinaki Chandra Ghose)]",
+        mnemonicsBn: "[৫ জন ভারতরত্ন প্রাপক (মোট প্রাপক ৫৩ জন)] · [২য় লোকপাল চেয়ারপার্সন = বিচারপতি এ. এম. খানউইলকর (১ম ছিলেন বিচারপতি পিনাকীচন্দ্র ঘোষ)]",
+        topics: [
+          {
+            id: "ca-2026-02-24-1",
+            category: "Awards & Honours",
+            headlineEn: "Five Bharat Ratna Awards Conferred — Taking Total Recipients Since 1954 to 53",
+            headlineBn: "একই বছরে ৫ জন বিশিষ্ট ব্যক্তিত্বকে 'ভারতরত্ন' সম্মান প্রদান (১৯৫৪ থেকে মোট প্রাপক ৫৩ জন)",
+            sourceTag: "PIB · President's Secretariat",
+            whyInNewsEn: "The President of India conferred India's highest civilian award, the Bharat Ratna, on five stalwarts: Karpoori Thakur, L.K. Advani, P.V. Narasimha Rao, Chaudhary Charan Singh, and Dr. M.S. Swaminathan.",
+            whyInNewsBn: "ভারতের রাষ্ট্রপতি ৫ জন বিশিষ্ট ব্যক্তিত্বকে দেশের সর্বোচ্চ অসামরিক সম্মান 'ভারতরত্ন' প্রদান করেছেন: কর্পূরী ঠাকুর, এল. কে. আডবাণী, পি. ভি. নরসিমহা রাও, চৌধুরী চরণ সিং এবং ড. এম. এস. স্বামীনাথন।",
+            examPointsEn: [
+              "Dr. M.S. Swaminathan ('Father of the Green Revolution in India'): First World Food Prize laureate (1987); chaired the National Commission on Farmers (2004) which recommended MSP at C2 + 50%.",
+              "Karpoori Thakur (posthumous): 2-time Chief Minister of Bihar, popularly known as 'Jannayak' (People's Leader), pioneered OBC sub-categorization (Mungeri Lal Commission, 1978).",
+              "P.V. Narasimha Rao (9th PM of India, 1991–96, 'Father of Indian Economic Reforms' & 73rd/74th Amendments) and Chaudhary Charan Singh (5th PM of India; Kisan Diwas is observed on his birthday, 23 December).",
+              "Bharat Ratna was instituted on 2 January 1954; first three recipients (1954) were C. Rajagopalachari, Dr. Sarvepalli Radhakrishnan, and Dr. C.V. Raman.",
+            ],
+            examPointsBn: [
+              "ড. এম. এস. স্বামীনাথন ('ভারতে সবুজ বিপ্লবের জনক'): ১৯৮৭ সালে প্রথম 'বিশ্ব খাদ্য পুরস্কার' (World Food Prize) লাভ করেন এবং ২০০৪ সালে জাতীয় কৃষক কমিশনের চেয়ারম্যান ছিলেন।",
+              "কর্পূরী ঠাকুর (মরণোত্তর): বিহারের প্রাক্তন মুখ্যমন্ত্রী, যিনি 'জননায়ক' নামে পরিচিত ছিলেন।",
+              "পি. ভি. নরসিমহা রাও (ভারতের ৯ম প্রধানমন্ত্রী, ১৯৯১-এর অর্থনৈতিক সংস্কার ও ৭৩/৭৪তম সংশোধনীর রূপকার) এবং চৌধুরী চরণ সিং (৫ম প্রধানমন্ত্রী; তাঁর জন্মদিন ২৩ ডিসেম্বর 'জাতীয় কৃষক দিবস')।",
+              "১৯৫৪ সালের ২ জানুয়ারি ভারতরত্ন প্রবর্তিত হয়; প্রথম তিন প্রাপক ছিলেন সি. রাজাগোপালাচারী, ড. সর্বপল্লী রাধাকৃষ্ণন এবং ড. সি. ভি. রমন।",
+            ],
+            staticGkLinkEn: "Under Article 18(1) of the Constitution (Abolition of Titles), the Supreme Court held in Balaji Raghavan vs Union of India (1996) that Bharat Ratna and Padma awards are NOT 'titles' and cannot be used as prefixes/suffixes to a recipient's name.",
+            staticGkLinkBn: "১৯৯৬ সালের বালাজি রাঘবন মামলায় সুপ্রিম কোর্ট জানায় যে ভারতরত্ন ও পদ্ম পুরস্কার সংবিধানের ১৮(১) ধারার 'খেতাব' (Title) নয়।",
+            examTrapEn: "Trap: Normally Bharat Ratna is capped at 3 per year, except in 1999 (4 recipients) and now 5 recipients in a single cycle (taking total recipients to 53).",
+            examTrapBn: "সতর্কতা: সাধারণত বছরে সর্বোচ্চ ৩ জনকে ভারতরত্ন দেওয়া হয়, তবে ১৯৯৯ সালে ৪ জনকে এবং এবার ৫ জনকে দেওয়া হয়েছে (মোট প্রাপক ৫৩ জন)।",
           },
-          correctOption: "B",
-          explanation: {
-            en: "Mission Divyastra was the codename for DRDO's first flight test of the Agni-5 ballistic missile equipped with MIRV technology.",
-            bn: "MIRV প্রযুক্তিসম্পন্ন অগ্নি-৫ ক্ষেপণাস্ত্রের পরীক্ষার নাম ছিল 'মিশন দিব্যাস্ত্র' (Mission Shakti ছিল ২০১৯ সালের অ্যান্টি-স্যাটেলাইট পরীক্ষা)।",
+        ],
+        mcqs: [
+          {
+            id: "mcq-2026-02-24-1",
+            category: "Awards & Honours",
+            stem: {
+              en: "Which Bharat Ratna recipient chaired the National Commission on Farmers (2004) that recommended fixing Minimum Support Price (MSP) at least 50% above the weighted average cost of production (C2+50%)?",
+              bn: "কোন ভারতরত্ন প্রাপক ২০০৪ সালে গঠিত 'জাতীয় কৃষক কমিশন'-এর চেয়ারম্যান ছিলেন, যা উৎপাদন খরচের (C2) ওপর অন্তত ৫০% যোগ করে MSP নির্ধারণের সুপারিশ করেছিল?",
+            },
+            options: {
+              A: { en: "Chaudhary Charan Singh", bn: "চৌধুরী চরণ সিং" },
+              B: { en: "Dr. M.S. Swaminathan", bn: "ড. এম. এস. স্বামীনাথন" },
+              C: { en: "Karpoori Thakur", bn: "কর্পূরী ঠাকুর" },
+              D: { en: "Dr. Verghese Kurien", bn: "ড. ভার্গিস কুরিয়েন" },
+            },
+            correctOption: "B",
+            explanation: {
+              en: "Dr. M.S. Swaminathan chaired the National Commission on Farmers (2004–2006) which recommended the C2 + 50% formula for MSP.",
+              bn: "ভারতে সবুজ বিপ্লবের জনক ড. এম. এস. স্বামীনাথন জাতীয় কৃষক কমিশনের (২০০৪) চেয়ারম্যান ছিলেন।",
+            },
           },
-        },
-      ],
-    },
-    {
-      editionDate: "2026-02-24",
-      titleEn: "February 2026 Categorized Capsule — Five Bharat Ratna Conferred & Lokpal Appointment",
-      titleBn: "ফেব্রুয়ারি ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — ৫ জন বিশিষ্ট ব্যক্তিত্বকে ভারতরত্ন প্রদান ও লোকপাল নিয়োগ",
-      summaryEn: "Categorized February 2026 digest covering Bharat Ratna conferred on Karpoori Thakur, L.K. Advani, P.V. Narasimha Rao, Chaudhary Charan Singh, and Dr. M.S. Swaminathan, plus Justice A.M. Khanwilkar appointed Chairperson of Lokpal.",
-      summaryBn: "ফেব্রুয়ারি ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: ড. এম. এস. স্বামীনাথন ও কর্পূরী ঠাকুর সহ ৫ জনকে ভারতরত্ন সম্মান এবং বিচারপতি এ. এম. খানউইলকরকে লোকপাল নিয়োগ।",
-      mnemonicsEn: "[5 Bharat Ratnas = Karpoori Thakur, L.K. Advani, P.V. Narasimha Rao, Charan Singh, M.S. Swaminathan (Total Laureates = 53)] · [2nd Lokpal Chairperson = Justice A.M. Khanwilkar (1st = Justice Pinaki Chandra Ghose)]",
-      mnemonicsBn: "[৫ জন ভারতরত্ন প্রাপক (মোট প্রাপক ৫৩ জন)] · [২য় লোকপাল চেয়ারপার্সন = বিচারপতি এ. এম. খানউইলকর (১ম ছিলেন বিচারপতি পিনাকীচন্দ্র ঘোষ)]",
-      topics: [
-        {
-          id: "ca-2026-02-24-1",
-          category: "Awards & Honours",
-          headlineEn: "Five Bharat Ratna Awards Conferred — Taking Total Recipients Since 1954 to 53",
-          headlineBn: "একই বছরে ৫ জন বিশিষ্ট ব্যক্তিত্বকে 'ভারতরত্ন' সম্মান প্রদান (১৯৫৪ থেকে মোট প্রাপক ৫৩ জন)",
-          sourceTag: "PIB · President's Secretariat",
-          whyInNewsEn: "The President of India conferred India's highest civilian award, the Bharat Ratna, on five stalwarts: Karpoori Thakur, L.K. Advani, P.V. Narasimha Rao, Chaudhary Charan Singh, and Dr. M.S. Swaminathan.",
-          whyInNewsBn: "ভারতের রাষ্ট্রপতি ৫ জন বিশিষ্ট ব্যক্তিত্বকে দেশের সর্বোচ্চ অসামরিক সম্মান 'ভারতরত্ন' প্রদান করেছেন: কর্পূরী ঠাকুর, এল. কে. আডবাণী, পি. ভি. নরসিমহা রাও, চৌধুরী চরণ সিং এবং ড. এম. এস. স্বামীনাথন।",
-          examPointsEn: [
-            "Dr. M.S. Swaminathan ('Father of the Green Revolution in India'): First World Food Prize laureate (1987); chaired the National Commission on Farmers (2004) which recommended MSP at C2 + 50%.",
-            "Karpoori Thakur (posthumous): 2-time Chief Minister of Bihar, popularly known as 'Jannayak' (People's Leader), pioneered OBC sub-categorization (Mungeri Lal Commission, 1978).",
-            "P.V. Narasimha Rao (9th PM of India, 1991–96, 'Father of Indian Economic Reforms' & 73rd/74th Amendments) and Chaudhary Charan Singh (5th PM of India; Kisan Diwas is observed on his birthday, 23 December).",
-            "Bharat Ratna was instituted on 2 January 1954; first three recipients (1954) were C. Rajagopalachari, Dr. Sarvepalli Radhakrishnan, and Dr. C.V. Raman.",
-          ],
-          examPointsBn: [
-            "ড. এম. এস. স্বামীনাথন ('ভারতে সবুজ বিপ্লবের জনক'): ১৯৮৭ সালে প্রথম 'বিশ্ব খাদ্য পুরস্কার' (World Food Prize) লাভ করেন এবং ২০০৪ সালে জাতীয় কৃষক কমিশনের চেয়ারম্যান ছিলেন।",
-            "কর্পূরী ঠাকুর (মরণোত্তর): বিহারের প্রাক্তন মুখ্যমন্ত্রী, যিনি 'জননায়ক' নামে পরিচিত ছিলেন।",
-            "পি. ভি. নরসিমহা রাও (ভারতের ৯ম প্রধানমন্ত্রী, ১৯৯১-এর অর্থনৈতিক সংস্কার ও ৭৩/৭৪তম সংশোধনীর রূপকার) এবং চৌধুরী চরণ সিং (৫ম প্রধানমন্ত্রী; তাঁর জন্মদিন ২৩ ডিসেম্বর 'জাতীয় কৃষক দিবস')।",
-            "১৯৫৪ সালের ২ জানুয়ারি ভারতরত্ন প্রবর্তিত হয়; প্রথম তিন প্রাপক ছিলেন সি. রাজাগোপালাচারী, ড. সর্বপল্লী রাধাকৃষ্ণন এবং ড. সি. ভি. রমন।",
-          ],
-          staticGkLinkEn: "Under Article 18(1) of the Constitution (Abolition of Titles), the Supreme Court held in Balaji Raghavan vs Union of India (1996) that Bharat Ratna and Padma awards are NOT 'titles' and cannot be used as prefixes/suffixes to a recipient's name.",
-          staticGkLinkBn: "১৯৯৬ সালের বালাজি রাঘবন মামলায় সুপ্রিম কোর্ট জানায় যে ভারতরত্ন ও পদ্ম পুরস্কার সংবিধানের ১৮(১) ধারার 'খেতাব' (Title) নয়।",
-          examTrapEn: "Trap: Normally Bharat Ratna is capped at 3 per year, except in 1999 (4 recipients) and now 5 recipients in a single cycle (taking total recipients to 53).",
-          examTrapBn: "সতর্কতা: সাধারণত বছরে সর্বোচ্চ ৩ জনকে ভারতরত্ন দেওয়া হয়, তবে ১৯৯৯ সালে ৪ জনকে এবং এবার ৫ জনকে দেওয়া হয়েছে (মোট প্রাপক ৫৩ জন)।",
-        },
-      ],
-      mcqs: [
-        {
-          id: "mcq-2026-02-24-1",
-          category: "Awards & Honours",
-          stem: {
-            en: "Which Bharat Ratna recipient chaired the National Commission on Farmers (2004) that recommended fixing Minimum Support Price (MSP) at least 50% above the weighted average cost of production (C2+50%)?",
-            bn: "কোন ভারতরত্ন প্রাপক ২০০৪ সালে গঠিত 'জাতীয় কৃষক কমিশন'-এর চেয়ারম্যান ছিলেন, যা উৎপাদন খরচের (C2) ওপর অন্তত ৫০% যোগ করে MSP নির্ধারণের সুপারিশ করেছিল?",
+        ],
+      },
+      {
+        editionDate: "2026-01-26",
+        titleEn: "January 2026 Categorized Capsule — Republic Day Chief Guest, ISRO XPoSat & Karpoori Thakur",
+        titleBn: "জানুয়ারি ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — প্রজাতন্ত্র দিবসের প্রধান অতিথি, ইসরোর XPoSat ও স্বচ্ছ সর্বেক্ষণ",
+        summaryEn: "Categorized January 2026 digest covering ISRO's PSLV-C58 / XPoSat (X-ray Polarimeter Satellite), Swachh Survekshan cleanest cities (Indore & Surat), and West Bengal Republic Day tableau.",
+        summaryBn: "জানুয়ারি ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: ইসরোর PSLV-C58 / XPoSat মহাকাশ মিশন এবং স্বচ্ছ সর্বেক্ষণ পুরস্কারে ইন্দোর ও সুরাট।",
+        mnemonicsEn: "[PSLV-C58 = XPoSat (India's 1st X-Ray Polarimeter Satellite, 2nd in world after NASA's IXPE)] · [Cleanest Cities = Indore & Surat (Joint 1st); Cleanest Ganga Town = Varanasi]",
+        mnemonicsBn: "[PSLV-C58 = XPoSat (ভারতের ১ম এক্স-রে পোলারিমিটার উপগ্রহ)] · [স্বচ্ছ সর্বেক্ষণ = ইন্দোর ও সুরাট যৌথভাবে ১ম]",
+        topics: [
+          {
+            id: "ca-2026-01-26-1",
+            category: "Science & Technology",
+            headlineEn: "ISRO Launches PSLV-C58 / XPoSat — India's First Dedicated X-Ray Polarimeter Satellite",
+            headlineBn: "ইসরোর PSLV-C58 / XPoSat উৎক্ষেপণ — ভারতের প্রথম এক্স-রে পোলারিমিটার উপগ্রহ",
+            sourceTag: "ISRO · GKToday Science",
+            whyInNewsEn: "ISRO launched XPoSat (X-ray Polarimeter Satellite) aboard PSLV-C58 from Satish Dhawan Space Centre, Sriharikota to study black holes, neutron stars, and pulsar radiation.",
+            whyInNewsBn: "কৃষ্ণগহ্বর (Black Holes) ও নিউট্রন নক্ষত্রের এক্স-রে বিকিরণ গবেষণার জন্য ইসরো শ্রীহরিকোটা থেকে PSLV-C58 রকেটের মাধ্যমে XPoSat উপগ্রহ উৎক্ষেপণ করেছে।",
+            examPointsEn: [
+              "XPoSat makes India only the 2nd country in the world (after NASA's IXPE — Imaging X-ray Polarimetry Explorer launched in 2021) to have a dedicated space observatory for X-ray polarization.",
+              "Carries 2 scientific payloads: POLIX (Polarimeter Instrument in X-rays, built by Raman Research Institute, Bengaluru) and XSPECT (X-ray Spectroscopy and Timing, built by URSC, ISRO).",
+              "Placed in a 650 km Low Earth Orbit (LEO) with a mission life of 5 years.",
+              "Also tested an indigenous Hydrogen Fuel Cell and woman-robot astronaut payload precursor ('Vyommitra' subsystem) on the POEM-3 orbital platform.",
+            ],
+            examPointsBn: [
+              "নাসার IXPE (২০২১)-এর পর ভারত বিশ্বের মাত্র দ্বিতীয় দেশ হিসেবে মহাকাশে নিজস্ব এক্স-রে পোলারিমিটার অবজারভেটরি (XPoSat) স্থাপন করেছে।",
+              "এতে ২টি পেলোড রয়েছে: POLIX (বেঙ্গালুরুর রমন রিসার্চ ইনস্টিটিউট নির্মিত) এবং XSPECT (ইসরোর ইউ. আর. রাও স্যাটেলাইট সেন্টার নির্মিত)।",
+              "উপগ্রহটিকে ৬৫০ কিমি উচ্চতার লো-আর্থ অরবিটে (LEO) স্থাপন করা হয়েছে (মেয়াদকাল ৫ বছর)।",
+              "PSLV-C58 এর চতুর্থ পর্যায়টিকে (POEM-3) মহাকাশ পরীক্ষাগার হিসেবে ব্যবহার করে ফুয়েল সেল পরীক্ষা করা হয়েছে।",
+            ],
+            staticGkLinkEn: "AstroSat (launched in September 2015 via PSLV-C30) was India's first dedicated multi-wavelength space observatory.",
+            staticGkLinkBn: "২০১৫ সালে উৎক্ষেপিত 'AstroSat' ছিল ভারতের প্রথম মাল্টি-ওয়েভলেংথ মহাকাশ মানমন্দির।",
+            examTrapEn: "Trap: Aditya-L1 (PSLV-C57) studies the Sun from Lagrange Point L1 (1.5 million km from Earth), whereas XPoSat (PSLV-C58) studies cosmic X-rays from a 650 km LEO.",
+            examTrapBn: "সতর্কতা: আদিত্য-L1 (PSLV-C57) সূর্য গবেষণার জন্য, আর XPoSat (PSLV-C58) কৃষ্ণগহ্বর ও এক্স-রে পোলারাইজেশন গবেষণার জন্য।",
           },
-          options: {
-            A: { en: "Chaudhary Charan Singh", bn: "চৌধুরী চরণ সিং" },
-            B: { en: "Dr. M.S. Swaminathan", bn: "ড. এম. এস. স্বামীনাথন" },
-            C: { en: "Karpoori Thakur", bn: "কর্পূরী ঠাকুর" },
-            D: { en: "Dr. Verghese Kurien", bn: "ড. ভার্গিস কুরিয়েন" },
+        ],
+        mcqs: [
+          {
+            id: "mcq-2026-01-26-1",
+            category: "Science & Technology",
+            stem: {
+              en: "Which launch vehicle was used by ISRO to place India's first X-ray Polarimeter Satellite (XPoSat) into orbit?",
+              bn: "ভারতের প্রথম এক্স-রে পোলারিমিটার উপগ্রহ 'XPoSat'-কে কক্ষপথে স্থাপন করতে ইসরো কোন উৎক্ষেপণ যান (রকেট) ব্যবহার করেছে?",
+            },
+            options: {
+              A: { en: "LVM3-M4", bn: "LVM3-M4" },
+              B: { en: "PSLV-C57", bn: "PSLV-C57" },
+              C: { en: "PSLV-C58", bn: "PSLV-C58" },
+              D: { en: "GSLV-F14", bn: "GSLV-F14" },
+            },
+            correctOption: "C",
+            explanation: {
+              en: "PSLV-C58 launched XPoSat; PSLV-C57 launched Aditya-L1; LVM3-M4 launched Chandrayaan-3; GSLV-F14 launched INSAT-3DS.",
+              bn: "PSLV-C58 রকেটের মাধ্যমে XPoSat উৎক্ষেপণ করা হয় (PSLV-C57 ছিল আদিত্য-L1 এবং LVM3-M4 ছিল চন্দ্রযান-৩)।",
+            },
           },
-          correctOption: "B",
-          explanation: {
-            en: "Dr. M.S. Swaminathan chaired the National Commission on Farmers (2004–2006) which recommended the C2 + 50% formula for MSP.",
-            bn: "ভারতে সবুজ বিপ্লবের জনক ড. এম. এস. স্বামীনাথন জাতীয় কৃষক কমিশনের (২০০৪) চেয়ারম্যান ছিলেন।",
+        ],
+      },
+      {
+        editionDate: "2025-12-28",
+        titleEn: "December 2025 Categorized Capsule — Kolkata's Durga Puja & Garba UNESCO ICH, COP28 Dubai & Sahitya Akademi",
+        titleBn: "ডিসেম্বর ২০২৫ ক্যাটাগরিভিত্তিক ক্যাপসুল — ইউনেস্কো অনন্য সাংস্কৃতিক ঐতিহ্য, COP28 দুবাই ও সাহিত্য অকাদেমি পুরস্কার",
+        summaryEn: "Categorized December 2025 digest kicking off the 12-month WBPSC Clerkship 2026 preparation window: UNESCO Intangible Cultural Heritage list (Garba of Gujarat & Durga Puja in Kolkata), COP28 UAE Consensus, and Bengali Sahitya Akademi winners.",
+        summaryBn: "ডিসেম্বর ২০২৫-এর কারেন্ট অ্যাফেয়ার্স (ডিসেম্বর ২০২৬ ক্লার্কশিপ পরীক্ষার ১ বছরের প্রস্তুতি শুরু): ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্য, COP28 দুবাই এবং বাংলা সাহিত্য অকাদেমি।",
+        mnemonicsEn: "[15th UNESCO ICH of India = Garba of Gujarat (14th was Durga Puja in Kolkata, 2021)] · [COP28 = Dubai, UAE (Loss & Damage Fund operationalized)]",
+        mnemonicsBn: "[ভারতের ১৫তম ইউনেস্কো অনন্য সাংস্কৃতিক ঐতিহ্য = গুজরাটের গরবা (১৪তম ছিল কলকাতার দুর্গাপূজা, ২০২১)] · [COP28 = দুবাই]",
+        topics: [
+          {
+            id: "ca-2025-12-28-1",
+            category: "West Bengal Special",
+            headlineEn: "UNESCO Intangible Cultural Heritage (ICH) of Humanity: Kolkata's Durga Puja (14th) & Garba of Gujarat (15th)",
+            headlineBn: "ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্য (Intangible Cultural Heritage): কলকাতার দুর্গাপূজা (১৪তম) ও গুজরাটের গরবা (১৫তম)",
+            sourceTag: "UNESCO · Ministry of Culture",
+            whyInNewsEn: "UNESCO inscribed 'Garba of Gujarat' as the 15th element from India on its Representative List of the Intangible Cultural Heritage of Humanity, following 'Durga Puja in Kolkata' (14th).",
+            whyInNewsBn: "'কলকাতার দুর্গাপূজা' (১৪তম)-র পর 'গুজরাটের গরবা' ভারতের ১৫তম উপাদান হিসেবে ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্যের (ICH) তালিকায় স্থান পেয়েছে।",
+            examPointsEn: [
+              "India now has 15 elements inscribed on UNESCO's Representative List of the Intangible Cultural Heritage (ICH) of Humanity.",
+              "West Bengal elements on UNESCO's ICH list: 1) Chhau Dance (inscribed in 2010 — Purulia Chhau of WB, Seraikella Chhau of Jharkhand, Mayurbhanj Chhau of Odisha) and 2) Durga Puja in Kolkata (inscribed in December 2021 as the 14th element).",
+              "First 3 elements from India inscribed in 2008: Tradition of Vedic Chanting, Ramlila, and Kutiyattam (Sanskrit theatre of Kerala).",
+              "Kumbh Mela was inscribed in 2017 and Yoga in 2016.",
+            ],
+            examPointsBn: [
+              "ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্যের (Intangible Cultural Heritage) তালিকায় ভারতের মোট ১৫টি উপাদান রয়েছে।",
+              "পশ্চিমবঙ্গের ২টি সংস্কৃতি এই তালিকায় রয়েছে: ১) ছৌ নাচ (২০১০ সালে অন্তর্ভুক্ত — পুরুলিয়া ছৌ) এবং ২) কলকাতার দুর্গাপূজা (ডিসেম্বর ২০২১-এ ১৪তম উপাদান হিসেবে অন্তর্ভুক্ত)।",
+              "১৫তম এবং সর্বশেষ ভারতীয় সংযোজন হলো 'গুজরাটের গরবা' (Garba of Gujarat)।",
+              "২০১৬ সালে 'যোগা' (Yoga) এবং ২০১৭ সালে 'কুম্ভমেলা' এই তালিকায় স্থান পেয়েছিল।",
+            ],
+            staticGkLinkEn: "UNESCO headquarters is located in Paris, France (founded on 16 November 1945); current Director-General is Audrey Azoulay.",
+            staticGkLinkBn: "ইউনেস্কোর (UNESCO) সদর দপ্তর ফ্রান্সের প্যারিসে অবস্থিত (প্রতিষ্ঠা: ১৬ নভেম্বর ১৯৪৫)।",
+            examTrapEn: "Trap: Santiniketan (2023) is a tangible UNESCO World Heritage Site (#41), whereas Durga Puja in Kolkata (2021) is on the UNESCO Intangible Cultural Heritage (ICH) list (#14).",
+            examTrapBn: "সতর্কতা: শান্তিনিকেতন (২০২৩) হলো ইউনেস্কো ওয়ার্ল্ড হেরিটেজ সাইট (৪১তম), আর কলকাতার দুর্গাপূজা (২০২১) হলো ইউনেস্কো অনন্য সাংস্কৃতিক ঐতিহ্য বা Intangible Heritage (১৪তম)।",
           },
-        },
-      ],
-    },
-    {
-      editionDate: "2026-01-26",
-      titleEn: "January 2026 Categorized Capsule — Republic Day Chief Guest, ISRO XPoSat & Karpoori Thakur",
-      titleBn: "জানুয়ারি ২০২৬ ক্যাটাগরিভিত্তিক ক্যাপসুল — প্রজাতন্ত্র দিবসের প্রধান অতিথি, ইসরোর XPoSat ও স্বচ্ছ সর্বেক্ষণ",
-      summaryEn: "Categorized January 2026 digest covering ISRO's PSLV-C58 / XPoSat (X-ray Polarimeter Satellite), Swachh Survekshan cleanest cities (Indore & Surat), and West Bengal Republic Day tableau.",
-      summaryBn: "জানুয়ারি ২০২৬-এর কারেন্ট অ্যাফেয়ার্স: ইসরোর PSLV-C58 / XPoSat মহাকাশ মিশন এবং স্বচ্ছ সর্বেক্ষণ পুরস্কারে ইন্দোর ও সুরাট।",
-      mnemonicsEn: "[PSLV-C58 = XPoSat (India's 1st X-Ray Polarimeter Satellite, 2nd in world after NASA's IXPE)] · [Cleanest Cities = Indore & Surat (Joint 1st); Cleanest Ganga Town = Varanasi]",
-      mnemonicsBn: "[PSLV-C58 = XPoSat (ভারতের ১ম এক্স-রে পোলারিমিটার উপগ্রহ)] · [স্বচ্ছ সর্বেক্ষণ = ইন্দোর ও সুরাট যৌথভাবে ১ম]",
-      topics: [
-        {
-          id: "ca-2026-01-26-1",
-          category: "Science & Technology",
-          headlineEn: "ISRO Launches PSLV-C58 / XPoSat — India's First Dedicated X-Ray Polarimeter Satellite",
-          headlineBn: "ইসরোর PSLV-C58 / XPoSat উৎক্ষেপণ — ভারতের প্রথম এক্স-রে পোলারিমিটার উপগ্রহ",
-          sourceTag: "ISRO · GKToday Science",
-          whyInNewsEn: "ISRO launched XPoSat (X-ray Polarimeter Satellite) aboard PSLV-C58 from Satish Dhawan Space Centre, Sriharikota to study black holes, neutron stars, and pulsar radiation.",
-          whyInNewsBn: "কৃষ্ণগহ্বর (Black Holes) ও নিউট্রন নক্ষত্রের এক্স-রে বিকিরণ গবেষণার জন্য ইসরো শ্রীহরিকোটা থেকে PSLV-C58 রকেটের মাধ্যমে XPoSat উপগ্রহ উৎক্ষেপণ করেছে।",
-          examPointsEn: [
-            "XPoSat makes India only the 2nd country in the world (after NASA's IXPE — Imaging X-ray Polarimetry Explorer launched in 2021) to have a dedicated space observatory for X-ray polarization.",
-            "Carries 2 scientific payloads: POLIX (Polarimeter Instrument in X-rays, built by Raman Research Institute, Bengaluru) and XSPECT (X-ray Spectroscopy and Timing, built by URSC, ISRO).",
-            "Placed in a 650 km Low Earth Orbit (LEO) with a mission life of 5 years.",
-            "Also tested an indigenous Hydrogen Fuel Cell and woman-robot astronaut payload precursor ('Vyommitra' subsystem) on the POEM-3 orbital platform.",
-          ],
-          examPointsBn: [
-            "নাসার IXPE (২০২১)-এর পর ভারত বিশ্বের মাত্র দ্বিতীয় দেশ হিসেবে মহাকাশে নিজস্ব এক্স-রে পোলারিমিটার অবজারভেটরি (XPoSat) স্থাপন করেছে।",
-            "এতে ২টি পেলোড রয়েছে: POLIX (বেঙ্গালুরুর রমন রিসার্চ ইনস্টিটিউট নির্মিত) এবং XSPECT (ইসরোর ইউ. আর. রাও স্যাটেলাইট সেন্টার নির্মিত)।",
-            "উপগ্রহটিকে ৬৫০ কিমি উচ্চতার লো-আর্থ অরবিটে (LEO) স্থাপন করা হয়েছে (মেয়াদকাল ৫ বছর)।",
-            "PSLV-C58 এর চতুর্থ পর্যায়টিকে (POEM-3) মহাকাশ পরীক্ষাগার হিসেবে ব্যবহার করে ফুয়েল সেল পরীক্ষা করা হয়েছে।",
-          ],
-          staticGkLinkEn: "AstroSat (launched in September 2015 via PSLV-C30) was India's first dedicated multi-wavelength space observatory.",
-          staticGkLinkBn: "২০১৫ সালে উৎক্ষেপিত 'AstroSat' ছিল ভারতের প্রথম মাল্টি-ওয়েভলেংথ মহাকাশ মানমন্দির।",
-          examTrapEn: "Trap: Aditya-L1 (PSLV-C57) studies the Sun from Lagrange Point L1 (1.5 million km from Earth), whereas XPoSat (PSLV-C58) studies cosmic X-rays from a 650 km LEO.",
-          examTrapBn: "সতর্কতা: আদিত্য-L1 (PSLV-C57) সূর্য গবেষণার জন্য, আর XPoSat (PSLV-C58) কৃষ্ণগহ্বর ও এক্স-রে পোলারাইজেশন গবেষণার জন্য।",
-        },
-      ],
-      mcqs: [
-        {
-          id: "mcq-2026-01-26-1",
-          category: "Science & Technology",
-          stem: {
-            en: "Which launch vehicle was used by ISRO to place India's first X-ray Polarimeter Satellite (XPoSat) into orbit?",
-            bn: "ভারতের প্রথম এক্স-রে পোলারিমিটার উপগ্রহ 'XPoSat'-কে কক্ষপথে স্থাপন করতে ইসরো কোন উৎক্ষেপণ যান (রকেট) ব্যবহার করেছে?",
+        ],
+        mcqs: [
+          {
+            id: "mcq-2025-12-28-1",
+            category: "West Bengal Special",
+            stem: {
+              en: "Which traditional dance form practised in Purulia district of West Bengal was inscribed on UNESCO's Intangible Cultural Heritage of Humanity list in 2010?",
+              bn: "পশ্চিমবঙ্গের পুরুলিয়া জেলায় প্রচলিত কোন ঐতিহ্যবাহী নৃত্যশৈলী ২০১০ সালে ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্যের (Intangible Cultural Heritage) তালিকায় স্থান পায়?",
+            },
+            options: {
+              A: { en: "Gambhira Dance", bn: "গম্ভীরা নাচ" },
+              B: { en: "Chhau Dance", bn: "ছৌ নাচ" },
+              C: { en: "Raibenshe Dance", bn: "রায়বেঁশে নাচ" },
+              D: { en: "Tusu Dance", bn: "টুসু নাচ" },
+            },
+            correctOption: "B",
+            explanation: {
+              en: "Chhau Dance (Purulia Chhau in West Bengal, Seraikella in Jharkhand, Mayurbhanj in Odisha) was inscribed on UNESCO's ICH list in 2010.",
+              bn: "২০১০ সালে ছৌ নাচ (পুরুলিয়া ছৌ, সেরাইকেলা ছৌ ও ময়ূরভঞ্জ ছৌ) ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্যের তালিকায় স্থান পায়।",
+            },
           },
-          options: {
-            A: { en: "LVM3-M4", bn: "LVM3-M4" },
-            B: { en: "PSLV-C57", bn: "PSLV-C57" },
-            C: { en: "PSLV-C58", bn: "PSLV-C58" },
-            D: { en: "GSLV-F14", bn: "GSLV-F14" },
-          },
-          correctOption: "C",
-          explanation: {
-            en: "PSLV-C58 launched XPoSat; PSLV-C57 launched Aditya-L1; LVM3-M4 launched Chandrayaan-3; GSLV-F14 launched INSAT-3DS.",
-            bn: "PSLV-C58 রকেটের মাধ্যমে XPoSat উৎক্ষেপণ করা হয় (PSLV-C57 ছিল আদিত্য-L1 এবং LVM3-M4 ছিল চন্দ্রযান-৩)।",
-          },
-        },
-      ],
-    },
-    {
-      editionDate: "2025-12-28",
-      titleEn: "December 2025 Categorized Capsule — Kolkata's Durga Puja & Garba UNESCO ICH, COP28 Dubai & Sahitya Akademi",
-      titleBn: "ডিসেম্বর ২০২৫ ক্যাটাগরিভিত্তিক ক্যাপসুল — ইউনেস্কো অনন্য সাংস্কৃতিক ঐতিহ্য, COP28 দুবাই ও সাহিত্য অকাদেমি পুরস্কার",
-      summaryEn: "Categorized December 2025 digest kicking off the 12-month WBPSC Clerkship 2026 preparation window: UNESCO Intangible Cultural Heritage list (Garba of Gujarat & Durga Puja in Kolkata), COP28 UAE Consensus, and Bengali Sahitya Akademi winners.",
-      summaryBn: "ডিসেম্বর ২০২৫-এর কারেন্ট অ্যাফেয়ার্স (ডিসেম্বর ২০২৬ ক্লার্কশিপ পরীক্ষার ১ বছরের প্রস্তুতি শুরু): ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্য, COP28 দুবাই এবং বাংলা সাহিত্য অকাদেমি।",
-      mnemonicsEn: "[15th UNESCO ICH of India = Garba of Gujarat (14th was Durga Puja in Kolkata, 2021)] · [COP28 = Dubai, UAE (Loss & Damage Fund operationalized)]",
-      mnemonicsBn: "[ভারতের ১৫তম ইউনেস্কো অনন্য সাংস্কৃতিক ঐতিহ্য = গুজরাটের গরবা (১৪তম ছিল কলকাতার দুর্গাপূজা, ২০২১)] · [COP28 = দুবাই]",
-      topics: [
-        {
-          id: "ca-2025-12-28-1",
-          category: "West Bengal Special",
-          headlineEn: "UNESCO Intangible Cultural Heritage (ICH) of Humanity: Kolkata's Durga Puja (14th) & Garba of Gujarat (15th)",
-          headlineBn: "ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্য (Intangible Cultural Heritage): কলকাতার দুর্গাপূজা (১৪তম) ও গুজরাটের গরবা (১৫তম)",
-          sourceTag: "UNESCO · Ministry of Culture",
-          whyInNewsEn: "UNESCO inscribed 'Garba of Gujarat' as the 15th element from India on its Representative List of the Intangible Cultural Heritage of Humanity, following 'Durga Puja in Kolkata' (14th).",
-          whyInNewsBn: "'কলকাতার দুর্গাপূজা' (১৪তম)-র পর 'গুজরাটের গরবা' ভারতের ১৫তম উপাদান হিসেবে ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্যের (ICH) তালিকায় স্থান পেয়েছে।",
-          examPointsEn: [
-            "India now has 15 elements inscribed on UNESCO's Representative List of the Intangible Cultural Heritage (ICH) of Humanity.",
-            "West Bengal elements on UNESCO's ICH list: 1) Chhau Dance (inscribed in 2010 — Purulia Chhau of WB, Seraikella Chhau of Jharkhand, Mayurbhanj Chhau of Odisha) and 2) Durga Puja in Kolkata (inscribed in December 2021 as the 14th element).",
-            "First 3 elements from India inscribed in 2008: Tradition of Vedic Chanting, Ramlila, and Kutiyattam (Sanskrit theatre of Kerala).",
-            "Kumbh Mela was inscribed in 2017 and Yoga in 2016.",
-          ],
-          examPointsBn: [
-            "ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্যের (Intangible Cultural Heritage) তালিকায় ভারতের মোট ১৫টি উপাদান রয়েছে।",
-            "পশ্চিমবঙ্গের ২টি সংস্কৃতি এই তালিকায় রয়েছে: ১) ছৌ নাচ (২০১০ সালে অন্তর্ভুক্ত — পুরুলিয়া ছৌ) এবং ২) কলকাতার দুর্গাপূজা (ডিসেম্বর ২০২১-এ ১৪তম উপাদান হিসেবে অন্তর্ভুক্ত)।",
-            "১৫তম এবং সর্বশেষ ভারতীয় সংযোজন হলো 'গুজরাটের গরবা' (Garba of Gujarat)।",
-            "২০১৬ সালে 'যোগা' (Yoga) এবং ২০১৭ সালে 'কুম্ভমেলা' এই তালিকায় স্থান পেয়েছিল।",
-          ],
-          staticGkLinkEn: "UNESCO headquarters is located in Paris, France (founded on 16 November 1945); current Director-General is Audrey Azoulay.",
-          staticGkLinkBn: "ইউনেস্কোর (UNESCO) সদর দপ্তর ফ্রান্সের প্যারিসে অবস্থিত (প্রতিষ্ঠা: ১৬ নভেম্বর ১৯৪৫)।",
-          examTrapEn: "Trap: Santiniketan (2023) is a tangible UNESCO World Heritage Site (#41), whereas Durga Puja in Kolkata (2021) is on the UNESCO Intangible Cultural Heritage (ICH) list (#14).",
-          examTrapBn: "সতর্কতা: শান্তিনিকেতন (২০২৩) হলো ইউনেস্কো ওয়ার্ল্ড হেরিটেজ সাইট (৪১তম), আর কলকাতার দুর্গাপূজা (২০২১) হলো ইউনেস্কো অনন্য সাংস্কৃতিক ঐতিহ্য বা Intangible Heritage (১৪তম)।",
-        },
-      ],
-      mcqs: [
-        {
-          id: "mcq-2025-12-28-1",
-          category: "West Bengal Special",
-          stem: {
-            en: "Which traditional dance form practised in Purulia district of West Bengal was inscribed on UNESCO's Intangible Cultural Heritage of Humanity list in 2010?",
-            bn: "পশ্চিমবঙ্গের পুরুলিয়া জেলায় প্রচলিত কোন ঐতিহ্যবাহী নৃত্যশৈলী ২০১০ সালে ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্যের (Intangible Cultural Heritage) তালিকায় স্থান পায়?",
-          },
-          options: {
-            A: { en: "Gambhira Dance", bn: "গম্ভীরা নাচ" },
-            B: { en: "Chhau Dance", bn: "ছৌ নাচ" },
-            C: { en: "Raibenshe Dance", bn: "রায়বেঁশে নাচ" },
-            D: { en: "Tusu Dance", bn: "টুসু নাচ" },
-          },
-          correctOption: "B",
-          explanation: {
-            en: "Chhau Dance (Purulia Chhau in West Bengal, Seraikella in Jharkhand, Mayurbhanj in Odisha) was inscribed on UNESCO's ICH list in 2010.",
-            bn: "২০১০ সালে ছৌ নাচ (পুরুলিয়া ছৌ, সেরাইকেলা ছৌ ও ময়ূরভঞ্জ ছৌ) ইউনেস্কোর অনন্য সাংস্কৃতিক ঐতিহ্যের তালিকায় স্থান পায়।",
-          },
-        },
-      ],
-    },
-  ];
+        ],
+      },
+    ];
 
   const todayIso = getTodayIso();
 
-  // Additional PSCWB-Specific High-Yield Topic Pool (WBCS, Clerkship, Miscellaneous, Food SI)
-  const pscwbSpecialPool: CaTopicItem[] = [
-    {
-      id: "pscwb-pool-1",
-      category: "West Bengal Special",
-      headlineEn: "Deocha Pachami Dewanganj-Harinsinga Coal Block (Birbhum) — India's Largest & World's 2nd Largest Coal Block",
-      headlineBn: "দেউচা পাঁচামি কয়লা খনি প্রকল্প (বীরভূম) — ভারতের বৃহত্তম এবং বিশ্বের দ্বিতীয় বৃহত্তম কয়লা খনি",
-      sourceTag: "WBIDCL · WBPSC Gazette Special",
-      whyInNewsEn: "West Bengal Industrial Development Corporation (WBIDCL) accelerated basalt mining and land rehabilitation at the Deocha Pachami coal block in Mohammad Bazar block of Birbhum district.",
-      whyInNewsBn: "বীরভূম জেলার মহম্মদবাজার ব্লকে অবস্থিত ভারতের বৃহত্তম কয়লা খনি 'দেউচা পাঁচামি' প্রকল্পে ব্যাসল্ট উত্তোলন ও পুনর্বাসন প্রক্রিয়া জোরদার হয়েছে।",
-      examPointsEn: [
-        "Located in Mohammad Bazar CD Block of Birbhum district (West Bengal); holds estimated reserves of ~2,102 million tonnes of coal and ~1,400 million cubic metres of black basalt.",
-        "Ranked as India's LARGEST and the world's SECOND-LARGEST coal block, allocated to West Bengal Power Development Corporation Limited (WBPDCL).",
-        "Raniganj Coalfield (Paschim Bardhaman) was the birthplace of coal mining in India (started in 1774 by Sumner and Heatly under Warren Hastings).",
-        "Damodar River Valley ('Ruhr of India') holds over 90% of West Bengal's Gondwana bituminous coal reserves.",
-      ],
-      examPointsBn: [
-        "বীরভূম জেলার মহম্মদবাজার ব্লকে অবস্থিত দেউচা পাঁচামি প্রকল্পে আনুমানিক ২,১০২ মিলিয়ন টন কয়লা এবং ১,৪০০ মিলিয়ন ঘনমিটার ব্যাসল্ট পাথরের ভাণ্ডার রয়েছে।",
-        "এটি ভারতের বৃহত্তম এবং বিশ্বের দ্বিতীয় বৃহত্তম কয়লা ব্লক (দায়িত্বে রয়েছে WBPDCL)।",
-        "পশ্চিম বর্ধমানের রাণীগঞ্জ কয়লাখনি অঞ্চলে ১৭৭৪ সালে ভারতের প্রথম কয়লা উত্তোলন শুরু হয়।",
-        "দামোদর উপত্যকাকে ('ভারতের রূঢ়') কেন্দ্র করে পশ্চিমবঙ্গের গন্ডোয়ানা যুগের বিটুমিনাস কয়লা সঞ্চিত রয়েছে।",
-      ],
-      staticGkLinkEn: "Anthracite is the highest-grade coal (85–95% carbon, found in Kalakot of J&K), whereas Gondwana coal in Raniganj & Jharia is Bituminous.",
-      staticGkLinkBn: "অ্যানথ্রাসাইট সর্বোৎকৃষ্ট কয়লা (৮৫–৯৫% কার্বন), আর রাণীগঞ্জ ও ঝরিয়ার কয়লা মূলত বিটুমিনাস শ্রেণির।",
-      examTrapEn: "Trap: Oldest coalfield in India = Raniganj (West Bengal); Largest coalfield by production = Jharia/Talcher; Largest single coal block = Deocha Pachami (Birbhum, WB).",
-      examTrapBn: "সতর্কতা: ভারতের প্রাচীনতম কয়লাখনি = রাণীগঞ্জ; বৃহত্তম একক কয়লা ব্লক = দেউচা পাঁচামি (বীরভূম)।",
-    },
-    {
-      id: "pscwb-pool-2",
-      category: "Environment & GI Tags",
-      headlineEn: "West Bengal GI Tags Master Revision: Tangail, Garad & Korial Sarees, Kalonunia Rice & Sundarban Honey",
-      headlineBn: "পশ্চিমবঙ্গের নতুন জিআই (GI) ট্যাগসমূহ: টাঙ্গাইল, গরদ ও কোরিয়াল শাড়ি, কালোনুনিয়া চাল এবং সুন্দরবনের মৌলি মধু",
-      sourceTag: "DPIIT GI Registry · PSCWB Special",
-      whyInNewsEn: "Five signature products of West Bengal — Tangail Saree, Garad Saree, Korial Saree, Kalonunia Rice ('Prince of Rice' of North Bengal), and Sundarban Honey ('Mouli' honey) — received official Geographical Indication (GI) tags.",
-      whyInNewsBn: "পশ্চিমবঙ্গের টাঙ্গাইল, গরদ ও কোরিয়াল শাড়ি, উত্তরবঙ্গের কালোনুনিয়া চাল এবং সুন্দরবনের প্রাকৃতিক মধু (মৌলি) নতুন জিআই (GI) স্বীকৃতি লাভ করেছে।",
-      examPointsEn: [
-        "Tangail Saree (Nadia & Purba Bardhaman — Phulia/Dhatrigram), Garad & Korial Sarees (Murshidabad & Birbhum silk weaving tradition) received GI registration for West Bengal.",
-        "Kalonunia Rice ('Prince of Rice'): Indigenous aromatic non-Basmati black-husked rice cultivated in Jalpaiguri, Cooch Behar, Alipurduar, and Darjeeling districts.",
-        "Sundarban Honey: Collected by traditional 'Moulis' from wild Apis dorsata (Rock Bee) hives in mangrove forests and processed by WBSFDA.",
-        "Darjeeling Tea was the FIRST product in India to receive a GI tag in 2004–05; other iconic WB GI tags include Banglar Rasogolla (2017), Gobindobhog & Tulaipanji Rice, Fazli/Himsagar/Lakshmanbhog Mangoes, Purulia Chau Mask, and Bankura Panchmura Terracotta.",
-      ],
-      examPointsBn: [
-        "নদিয়া ও পূর্ব বর্ধমানের (ফুলিয়া) টাঙ্গাইল শাড়ি এবং মুর্শিদাবাদ ও বীরভূমের গরদ ও কোরিয়াল রেশম শাড়ি পশ্চিমবঙ্গের নামে জিআই ট্যাগ পেয়েছে।",
-        "কালোনুনিয়া চাল ('প্রিন্স অব রাইস'): জলপাইগুড়ি, কোচবিহার ও আলিপুরদুয়ার জেলায় উৎপাদিত সুগন্ধি চাল।",
-        "সুন্দরবনের মধু: ম্যানগ্রোভ অরণ্য থেকে মৌলিদের সংগৃহীত প্রাকৃতিক মধু (WBSFDA দ্বারা বিপণনকৃত)।",
-        "দার্জিলিং চা ২০০৪–০৫ সালে ভারতের প্রথম জিআই ট্যাগ পেয়েছিল; বাংলার রসগোল্লা ২০১৭ সালে জিআই ট্যাগ পায়।",
-      ],
-      staticGkLinkEn: "GI tags in India are governed by the Geographical Indications of Goods (Registration and Protection) Act, 1999 (enforced Sept 2003; valid for 10 years at a time; Registry HQ: Chennai).",
-      staticGkLinkBn: "১৯৯৯ সালের জিআই আইন অনুযায়ী জিআই নিবন্ধনের মেয়াদ ১০ বছর (সদর দপ্তর: চেন্নাই)।",
-      examTrapEn: "Trap: Patent Office headquarters in India is in Kolkata, whereas the Geographical Indications (GI) Registry headquarters is in Chennai.",
-      examTrapBn: "সতর্কতা: ভারতের পেটেন্ট অফিসের সদর দপ্তর কলকাতায়, কিন্তু জিআই রেজিস্ট্রির সদর দপ্তর চেন্নাইতে।",
-    },
-    {
-      id: "pscwb-pool-3",
-      category: "Polity & Governance",
-      headlineEn: "16th Finance Commission of India (Article 280) — Chaired by Dr. Arvind Panagariya (Award Period: 2026–2031)",
-      headlineBn: "ভারতের ১৬তম অর্থ কমিশন (ধারা ২৮০) — চেয়ারম্যান ড. অরবিন্দ পানাগড়িয়া (সুপারিশকাল: ২০২৬–২০৩১)",
-      sourceTag: "PIB Finance · WBCS Polity Core",
-      whyInNewsEn: "The 16th Finance Commission headed by former NITI Aayog Vice-Chairman Dr. Arvind Panagariya held consultations with the West Bengal Government regarding horizontal & vertical tax devolution for 2026–2031.",
-      whyInNewsBn: "ড. অরবিন্দ পানাগড়িয়ার নেতৃত্বাধীন ১৬তম অর্থ কমিশন ২০২৬–২০৩১ মেয়াদের কর বণ্টন নিয়ে রাজ্যগুলির সাথে আলোচনা সম্পন্ন করেছে।",
-      examPointsEn: [
-        "Constituted by the President of India under Article 280(1) of the Constitution every 5 years to recommend distribution of net tax proceeds between the Centre and States.",
-        "Chairman of 16th Finance Commission: Dr. Arvind Panagariya (1st Vice-Chairman of NITI Aayog); Secretary: Ritvik Ranjanam Pandey.",
-        "4 Full-time/Part-time Members: Ajay Narayan Jha, Annie George Mathew, Dr. Manoj Panda, and Dr. Soumya Kanti Ghosh.",
-        "Award period of the 16th Finance Commission runs for 5 years from 1 April 2026 to 31 March 2031.",
-      ],
-      examPointsBn: [
-        "সংবিধানের ২৮০ নং ধারা অনুযায়ী ভারতের রাষ্ট্রপতি প্রতি ৫ বছর অন্তর কেন্দ্র ও রাজ্যের মধ্যে রাজস্ব বণ্টনের সুপারিশের জন্য অর্থ কমিশন গঠন করেন।",
-        "১৬তম অর্থ কমিশনের চেয়ারম্যান: ড. অরবিন্দ পানাগড়িয়া (নীতি আয়োগের প্রথম ভাইস-চেয়ারম্যান); সচিব: ঋত্বিক রঞ্জনম পান্ডে।",
-        "১৬তম অর্থ কমিশনের সুপারিশ কার্যকর থাকবে ১ এপ্রিল ২০২৬ থেকে ৩১ মার্চ ২০৩১ পর্যন্ত (৫ বছর)।",
-        "১৫তম অর্থ কমিশনের চেয়ারম্যান ছিলেন এন. কে. সিং (৪১% উল্লম্ব কর বণ্টনের সুপারিশ করেছিলেন)।",
-      ],
-      staticGkLinkEn: "1st Finance Commission of India was constituted in 1951 under the chairmanship of K.C. Neogy (from West Bengal); State Finance Commission is constituted under Article 243-I (Panchayats) & 243-Y (Municipalities).",
-      staticGkLinkBn: "ভারতের প্রথম অর্থ কমিশন ১৯৫১ সালে কে. সি. নিয়োগীর সভাপতিত্বে গঠিত হয়; রাজ্য অর্থ কমিশন সংবিধানের ২৪৩-I এবং ২৪৩-Y ধারার অধীনে গঠিত হয়।",
-      examTrapEn: "Trap: Central Finance Commission = Article 280; State Finance Commission = Article 243-I & 243-Y.",
-      examTrapBn: "সতর্কতা: কেন্দ্রীয় অর্থ কমিশন = ধারা ২৮০; রাজ্য অর্থ কমিশন = ধারা ২৪৩-I ও ২৪৩-Y।",
-    },
-    {
-      id: "pscwb-pool-4",
-      category: "West Bengal Special",
-      headlineEn: "Ghatal Master Plan (Shilabati–Kangsabati Basin), Karmashree Scheme & Damodar Valley Corporation (DVC)",
-      headlineBn: "ঘাটাল মাস্টার প্ল্যান (শিলাবতী নদী অববাহিকা), কর্মশ্রী প্রকল্প ও দামোদর ভ্যালি কর্পোরেশন (DVC)",
-      sourceTag: "WB Irrigation & Waterways · PSCWB Geography",
-      whyInNewsEn: "The West Bengal Government allocated state budget funding to execute the long-pending Ghatal Master Plan in Paschim Medinipur and launched the 'Karmashree' 50-day wage employment scheme.",
-      whyInNewsBn: "পশ্চিমবঙ্গ সরকার নিজস্ব অর্থায়নে পশ্চিম মেদিনীপুরের 'ঘাটাল মাস্টার প্ল্যান' রূপায়ণ এবং গ্রামীণ কর্মসংস্থানের জন্য 'কর্মশ্রী' প্রকল্প চালু করেছে।",
-      examPointsEn: [
-        "Ghatal Master Plan addresses chronic monsoon flooding in Paschim & Purba Medinipur across the Shilabati (Silai), Kangsabati (Kasai), and Rupnarayan river basins (Note: Dwarakeswar + Shilabati = Rupnarayan River near Ghatal).",
-        "Karmashree Scheme: State-funded rural employment scheme guaranteeing at least 50 days of wage work per year to every job-card holder in West Bengal.",
-        "Damodar Valley Corporation (DVC) was established on 7 July 1948 as Independent India's FIRST multipurpose river valley project, modeled on the Tennessee Valley Authority (TVA) of the USA.",
-        "4 key DVC dams: Tilaiya & Maithon (on Barakar River), Konar (on Konar River), and Panchet (on Damodar River) + Durgapur Barrage (1955).",
-      ],
-      examPointsBn: [
-        "ঘাটাল মাস্টার প্ল্যান শিলাবতী, কংসাবতী ও রূপনারায়ণ নদী অববাহিকায় বন্যা নিয়ন্ত্রণের প্রকল্প (দ্বারকেশ্বর ও শিলাবতী নদীর মিলিত প্রবাহ হলো রূপনারায়ণ)।",
-        "কর্মশ্রী প্রকল্প: রাজ্যের জব-কার্ডধারী গ্রামীণ পরিবারগুলিকে বছরে অন্তত ৫০ দিনের নিশ্চিত কাজ প্রদানের জন্য পশ্চিমবঙ্গ সরকারের নিজস্ব প্রকল্প।",
-        "দামোদর ভ্যালি কর্পোরেশন (DVC) ১৯৪৮ সালের ৭ জুলাই স্বাধীন ভারতের প্রথম বহুমুখী নদী উপত্যকা পরিকল্পনা হিসেবে গঠিত হয় (মার্কিন যুক্তরাষ্ট্রের TVA-র আদলে)।",
-        "DVC-এর ৪টি প্রধান বাঁধ: তিলাইয়া ও মাইথন (বরাকর নদী), কোনার (কোনার নদী) এবং পাঞ্চেত (দামোদর নদ)।",
-      ],
-      staticGkLinkEn: "Damodar River was historically called the 'Sorrow of Bengal' (বাংলার দুঃখ); it originates from Khamarpat Hill on the Chota Nagpur Plateau (Jharkhand) and joins the Hooghly River at Falta.",
-      staticGkLinkBn: "দামোদর নদ ছোটনাগপুর মালভূমির খামারপাত পাহাড় থেকে উৎপন্ন হয়ে ফলতার কাছে হুগলি নদীতে মিশেছে।",
-      examTrapEn: "Trap: Tilaiya and Maithon dams are built on the BARAKAR River (main tributary of Damodar), whereas Panchet dam is built on the DAMODAR River itself.",
-      examTrapBn: "সতর্কতা: তিলাইয়া ও মাইথন বাঁধ বরাকর নদীর ওপর, আর পাঞ্চেত বাঁধ দামোদর নদের ওপর নির্মিত।",
-    },
-    {
-      id: "pscwb-pool-5",
-      category: "Sports & Tournaments",
-      headlineEn: "133rd Durand Cup Football (Vivekananda Yuba Bharati Krirangan, Kolkata) — NorthEast United FC Wins Maiden Title",
-      headlineBn: "১৩৩তম ডুরান্ড কাপ ফুটবল (যুবভারতী ক্রীড়াঙ্গন, কলকাতা) — মোহনবাগানকে হারিয়ে নর্থ-ইস্ট ইউনাইটেডের প্রথম খেতাব জয়",
-      sourceTag: "GKToday Sports · Kolkata Maidan Special",
-      whyInNewsEn: "NorthEast United FC defeated defending champions Mohun Bagan Super Giant via penalty shootout at Salt Lake Stadium (Kolkata) to win their first-ever Durand Cup trophy.",
-      whyInNewsBn: "কলকাতার বিবেকানন্দ যুবভারতী ক্রীড়াঙ্গনে অনুষ্ঠিত ১৩৩তম ডুরান্ড কাপ ফাইনালে মোহনবাগান সুপার জায়ান্টকে পেনাল্টি শুটআউটে হারিয়ে নর্থ-ইস্ট ইউনাইটেড প্রথমবার চ্যাম্পিয়ন হয়েছে।",
-      examPointsEn: [
-        "Durand Cup (instituted in 1888 at Shimla by Sir Mortimer Durand, Foreign Secretary of British India) is the OLDEST football tournament in Asia and 3rd oldest in the world.",
-        "Golden Ball (Best Player): Noah Sadaoui; Golden Boot (Top Scorer): Noah Sadaoui; Golden Glove (Best Goalkeeper): Gurmeet Singh (NorthEast United FC).",
-        "Mohun Bagan & East Bengal are the most successful clubs in Durand Cup history (17 and 16 titles respectively).",
-        "Mohun Bagan AC (founded 15 August 1889 in North Kolkata) became the first Indian club to lift the IFA Shield on 29 July 1911 defeating East Yorkshire Regiment (2–1) under captain Shibdas Bhaduri.",
-      ],
-      examPointsBn: [
-        "১৮৮৮ সালে সিমলায় স্যার মর্টিমার ডুরান্ড প্রবর্তিত 'ডুরান্ড কাপ' এশিয়ার প্রাচীনতম ফুটবল টুর্নামেন্ট।",
-        "গোল্ডেন গ্লাভস জিতেছেন নর্থ-ইস্ট ইউনাইটেডের গোলরক্ষক গুরমীত সিং এবং গোল্ডেন বুট ও বল জিতেছেন নোয়া সাদাউই।",
-        "মোহনবাগান (১৭ বার) এবং ইস্টবেঙ্গল (১৬ বার) ডুরান্ড কাপের ইতিহাসে সফলতম দুটি ক্লাব।",
-        "১৯১১ সালের ২৯ জুলাই শিবদাস ভাদুড়ীর নেতৃত্বে মোহনবাগান ইস্ট ইয়র্কশায়ার রেজিমেন্টকে ২–১ গোলে হারিয়ে প্রথম ভারতীয় দল হিসেবে আইএফএ শিল্ড জয় করে।",
-      ],
-      staticGkLinkEn: "29 July is celebrated annually as 'Mohun Bagan Day'; National Sports Day in India is celebrated on 29 August (Major Dhyan Chand's birthday).",
-      staticGkLinkBn: "২৯ জুলাই 'মোহনবাগান দিবস' এবং ২৯ আগস্ট মেজর ধ্যানচাঁদের জন্মদিনে 'জাতীয় ক্রীড়া দিবস' পালিত হয়।",
-      examTrapEn: "Trap: Oldest football club in India = Mohun Bagan AC (1889); Oldest football tournament in Asia = Durand Cup (1888).",
-      examTrapBn: "সতর্কতা: ভারতের প্রাচীনতম ফুটবল ক্লাব মোহনবাগান (১৮৮৯), আর এশিয়ার প্রাচীনতম টুর্নামেন্ট ডুরান্ড কাপ (১৮৮৮)।",
-    },
-    {
-      id: "pscwb-pool-6",
-      category: "Economy & Banking",
-      headlineEn: "Classical Language Status Conferred on Bengali (বাংলা) — Total 11 Classical Languages in India",
-      headlineBn: "বাংলা ভাষাকে 'ধ্রুপদী ভাষা' (Classical Language)-র সরকারি স্বীকৃতি — ভারতে মোট ধ্রুপদী ভাষা ১১টি",
-      sourceTag: "PIB Culture · WBPSC Compulsory GK",
-      whyInNewsEn: "The Union Cabinet approved conferring 'Classical Language' (ধ্রুপদী ভাষা) status on five more languages — Bengali, Marathi, Assamese, Pali, and Prakrit — taking the total number of Classical Languages in India from 6 to 11.",
-      whyInNewsBn: "কেন্দ্রীয় মন্ত্রিসভা বাংলা, মারাঠি, অসমীয়া, পালি এবং প্রাকৃত — এই ৫টি ভাষাকে নতুন করে 'ধ্রুপদী ভাষা' (Classical Language) হিসেবে স্বীকৃতি দেওয়ায় ভারতে মোট ধ্রুপদী ভাষার সংখ্যা ৬ থেকে বেড়ে ১১ হয়েছে।",
-      examPointsEn: [
-        "5 Newly Added Classical Languages: Bengali (বাংলা), Marathi, Assamese, Pali, and Prakrit.",
-        "Earlier 6 Classical Languages: Tamil (2004 — 1st), Sanskrit (2005), Kannada (2008), Telugu (2008), Malayalam (2013), and Odia (2014).",
-        "Historical proof of Bengali's antiquity (1,500–2,000 years) was anchored by the 'Charyapada' (চর্যাপদ — earliest extant Bengali Buddhist mystic songs discovered by Haraprasad Shastri at the Royal Court Library of Nepal in 1907) and early inscriptions.",
-        "The Eighth Schedule of the Indian Constitution (Articles 344(1) and 351) currently recognizes 22 official languages (Note: Pali and Prakrit are Classical Languages now, though NOT in the 8th Schedule!).",
-      ],
-      examPointsBn: [
-        "নতুন স্বীকৃত ৫টি ধ্রুপদী ভাষা হলো: বাংলা, মারাঠি, অসমীয়া, পালি এবং প্রাকৃত (মোট ধ্রুপদী ভাষা = ১১টি)।",
-        "পূর্ববর্তী ৬টি ধ্রুপদী ভাষা ছিল: তামিল (২০০৪ — প্রথম), সংস্কৃত (২০০৫), কন্নড় (২০০৮), তেলুগু (২০০৮), মালয়ালম (২০১৩) এবং ওড়িয়া (২০১৪)।",
-        "১৯০৭ সালে মহামহোপাধ্যায় হরপ্রসাদ শাস্ত্রী নেপালের রাজদরবারের গ্রন্থাগার থেকে বাংলা ভাষার প্রাচীনতম নিদর্শন 'চর্যাপদ' আবিষ্কার করেন।",
-        "সংবিধানের অষ্টম তফসিলে (ধারা ৩৪৪ ও ৩৫১) বর্তমানে ২২টি ভাষা রয়েছে (লক্ষ্যণীয়: পালি ও প্রাকৃত ধ্রুপদী ভাষা হলেও অষ্টম তফসিলের ২২টি ভাষার অন্তর্ভুক্ত নয়)।",
-      ],
-      staticGkLinkEn: "Original Constitution (1950) had 14 languages in the 8th Schedule: Sindhi was added by 21st Amendment (1967); Konkani, Manipuri & Nepali by 71st Amendment (1992); Bodo, Dogri, Maithili & Santhali by 92nd Amendment (2003).",
-      staticGkLinkBn: "৯২তম সংবিধান সংশোধনীর (২০০৩) মাধ্যমে বোড়ো, ডোগরি, মৈথিলি এবং সাঁওতালি ভাষা অষ্টম তফসিলে যুক্ত হয়।",
-      examTrapEn: "Trap: Pali and Prakrit are among the 11 Classical Languages of India, but they are NOT among the 22 languages in the 8th Schedule of the Constitution.",
-      examTrapBn: "সতর্কতা: পালি ও প্রাকৃত ভারতের ১১টি ধ্রুপদী ভাষার অন্তর্ভুক্ত হলেও সংবিধানের অষ্টম তফসিলের ২২টি ভাষার তালিকায় নেই।",
-    },
-    {
-      id: "pscwb-pool-7",
-      category: "Polity & Governance",
-      headlineEn: "West Bengal Legislative Assembly Passes 'Aparajita Woman and Child Bill, 2024' & Articles 200–201",
-      headlineBn: "পশ্চিমবঙ্গ বিধানসভায় 'অপরাজিতা ওমেন অ্যান্ড চাইল্ড বিল' পাশ এবং সংবিধানের ২০০ ও ২০১ নং ধারা",
-      sourceTag: "WB Assembly Gazette · The Hindu Polity",
-      whyInNewsEn: "A special session of the West Bengal Legislative Assembly unanimously passed the 'Aparajita Woman and Child (West Bengal Criminal Laws Amendment) Bill', which was subsequently reserved by the Governor for the President's consideration under Article 200.",
-      whyInNewsBn: "পশ্চিমবঙ্গ বিধানসভার বিশেষ অধিবেশনে সর্বসম্মতিক্রমে 'অপরাজিতা বিল' পাশ হয় এবং রাজ্যপাল সংবিধানের ২০০ নং ধারা অনুযায়ী বিলটি রাষ্ট্রপতির বিবেচনার জন্য সংরক্ষিত রাখেন।",
-      examPointsEn: [
-        "Under Article 200 of the Constitution, when a State Bill is presented to the Governor, the Governor has 4 options: grant assent, withhold assent, return the bill (if not a Money Bill) for reconsideration, or reserve the bill for the consideration of the President.",
-        "Under Article 201, when a Bill is reserved for the President, the President may either give assent or withhold assent (or direct the Governor to return it to the State Legislature).",
-        "Criminal law and criminal procedure fall under the Concurrent List (List III — Entries 1 and 2) of the Seventh Schedule of the Constitution.",
-        "Under Article 254(2), if a State law on a Concurrent List subject is repugnant to an earlier Parliamentary law (such as Bharatiya Nyaya Sanhita), it prevails in that State ONLY if reserved for the President and receives Presidential assent.",
-      ],
-      examPointsBn: [
-        "সংবিধানের ২০০ নং ধারা অনুযায়ী রাজ্যপাল কোনো বিলে সম্মতি দিতে পারেন, সম্মতি স্থগিত রাখতে পারেন, পুনর্বিবেচনার জন্য ফেরত পাঠাতে পারেন অথবা রাষ্ট্রপতির বিবেচনার জন্য সংরক্ষিত রাখতে পারেন।",
-        "সংবিধানের ২০১ নং ধারায় রাষ্ট্রপতির কাছে সংরক্ষিত রাজ্য বিলের অনুমোদন বা প্রত্যাখ্যানের বিধান রয়েছে।",
-        "ফৌজদারি আইন (Criminal Law) ও ফৌজদারি কার্যবিধি সংবিধানের সপ্তম তফসিলের 'যুগ্ম তালিকা' (Concurrent List — List III)-র অন্তর্ভুক্ত।",
-        "ধারা ২৫৪(২) অনুযায়ী যুগ্ম তালিকার কোনো বিষয়ে কেন্দ্রীয় আইনের সাথে বিরোধ থাকলে রাজ্য আইনটি কেবল তখনই রাজ্যে কার্যকর হবে যদি রাষ্ট্রপতি তাতে সম্মতি প্রদান করেন।",
-      ],
-      staticGkLinkEn: "West Bengal has a Unicameral Legislature (Legislative Assembly / Bidhan Sabha with 294 elected seats); the West Bengal Legislative Council (Bidhan Parishad) was abolished on 1 August 1969 under Article 169.",
-      staticGkLinkBn: "১৯৬৯ সালের ১ আগস্ট সংবিধানের ১৬৯ নং ধারা অনুযায়ী পশ্চিমবঙ্গ বিধান পরিষদ (Legislative Council) বিলুপ্ত করা হয়; বর্তমানে পশ্চিমবঙ্গ বিধানসভার আসন সংখ্যা ২৯৪।",
-      examTrapEn: "Trap: President's Veto over Central Bills = Article 111; Governor's options on State Bills = Article 200; President's consideration of reserved State Bills = Article 201.",
-      examTrapBn: "সতর্কতা: কেন্দ্রীয় বিলে রাষ্ট্রপতির সম্মতি = ধারা ১১১; রাজ্য বিলে রাজ্যপালের ক্ষমতা = ধারা ২০০; সংরক্ষিত রাজ্য বিলে রাষ্ট্রপতির ক্ষমতা = ধারা ২০১।",
-    },
-    {
-      id: "pscwb-pool-8",
-      category: "Environment & GI Tags",
-      headlineEn: "43rd UNESCO World Heritage Site of India: Charaideo Moidams (Assam) & West Bengal's 3 UNESCO World Heritage Sites",
-      headlineBn: "ভারতের ৪৩তম ইউনেস্কো ওয়ার্ল্ড হেরিটেজ সাইট: আসামের 'চরাইদেও মৈদাম' এবং পশ্চিমবঙ্গের ৩টি বিশ্ব ঐতিহ্য ক্ষেত্র",
-      sourceTag: "UNESCO 46th Session (New Delhi) · PIB Culture",
-      whyInNewsEn: "At the 46th Session of the World Heritage Committee hosted for the first time by India at Bharat Mandapam (New Delhi), Assam's 'Moidams — the Mound-Burial System of the Ahom Dynasty' at Charaideo was inscribed as India's 43rd UNESCO World Heritage Site.",
-      whyInNewsBn: "নতুন দিল্লির ভারত মণ্ডপমে অনুষ্ঠিত বিশ্ব ঐতিহ্য কমিটির ৪৬তম অধিবেশনে আসামের আহোম রাজবংশের সমাধিক্ষেত্র 'চরাইদেও মৈদাম' ভারতের ৪৩তম ইউনেস্কো ওয়ার্ল্ড হেরিটেজ সাইটের স্বীকৃতি পেয়েছে।",
-      examPointsEn: [
-        "India now has 43 UNESCO World Heritage Sites: 35 Cultural, 7 Natural, and 1 Mixed site (Khangchendzonga National Park in Sikkim).",
-        "Charaideo Moidams (located in eastern Assam, founded by first Ahom King Chao Lung Siu-Ka-Pha in 1253 CE) are royal mound-burial vaults often compared to the Pyramids of Egypt.",
-        "West Bengal has 3 Tangible UNESCO World Heritage Sites: 1) Sundarbans National Park (1987, Natural), 2) Darjeeling Himalayan Railway (1999, Cultural — Mountain Railways of India), and 3) Santiniketan (September 2023 — 41st site of India, Cultural).",
-        "42nd UNESCO World Heritage Site of India (2023) was the Sacred Ensembles of the Hoysalas (Belur, Halebidu, and Somnathpura in Karnataka).",
-      ],
-      examPointsBn: [
-        "ভারতে বর্তমানে মোট ৪৩টি ইউনেস্কো ওয়ার্ল্ড হেরিটেজ সাইট রয়েছে (৩৫টি সাংস্কৃতিক, ৭টি প্রাকৃতিক এবং ১টি মিশ্র — সিকিমের কাঞ্চনজঙ্ঘা জাতীয় উদ্যান)।",
-        "আসামের চরাইদেও মৈদাম হলো আহোম রাজবংশের রাজকীয় সমাধিস্তূপ (১২৫৩ খ্রিস্টাব্দে প্রথম আহোম রাজা চাওলুং চুকাফা প্রতিষ্ঠিত), যাকে 'আসামের পিরামিড' বলা হয়।",
-        "পশ্চিমবঙ্গে ৩টি ইউনেস্কো ওয়ার্ল্ড হেরিটেজ সাইট রয়েছে: ১) সুন্দরবন জাতীয় উদ্যান (১৯৮৭), ২) দার্জিলিং হিমালয়ান রেলওয়ে (১৯৯৯) এবং ৩) শান্তিনিকেতন (২০২৩ — ভারতের ৪১তম সাইট)।",
-        "ভারতের ৪২তম ইউনেস্কো ওয়ার্ল্ড হেরিটেজ সাইট হলো কর্ণাটকের 'হোয়সল মন্দিরসমূহ' (বেলুড়, হালেবিড়ু ও সোমনাথপুরা)।",
-      ],
-      staticGkLinkEn: "Agra Fort, Ajanta Caves, Ellora Caves, and Taj Mahal were the FIRST four sites from India inscribed on the UNESCO World Heritage list in 1983.",
-      staticGkLinkBn: "১৯৮৩ সালে ভারতের প্রথম ৪টি স্থান ইউনেস্কো বিশ্ব ঐতিহ্য তালিকায় স্থান পায়: অজন্তা গুহা, ইলোরা গুহা, আগ্রা ফোর্ট এবং তাজমহল।",
-      examTrapEn: "Trap: 41st UNESCO Site = Santiniketan (West Bengal); 42nd = Hoysala Temples (Karnataka); 43rd = Charaideo Moidams (Assam).",
-      examTrapBn: "সতর্কতা: ৪১তম ইউনেস্কো সাইট = শান্তিনিকেতন (পশ্চিমবঙ্গ); ৪২তম = হোয়সল মন্দির (কর্ণাটক); ৪৩তম = চরাইদেও মৈদাম (আসাম)।",
-    },
-    {
-      id: "pscwb-pool-9",
-      category: "Science & Technology",
-      headlineEn: "Nobel Prizes 2024/2026 Cycle: AI Pioneers (Hopfield & Hinton in Physics; Hassabis & Jumper in Chemistry) & Economics (Acemoglu, Johnson, Robinson)",
-      headlineBn: "নোবেল পুরস্কার সংকলন: কৃত্রিম বুদ্ধিমত্তা (পদার্থবিদ্যা ও রসায়ন), অর্থনীতি (আসেমোগ্লু, জনসন, রবিনসন) এবং সাহিত্য (হান কাং)",
-      sourceTag: "Royal Swedish Academy · GKToday Nobel Special",
-      whyInNewsEn: "The Royal Swedish Academy of Sciences awarded the Nobel Prizes recognizing foundational breakthroughs in Artificial Neural Networks, AlphaFold protein structure prediction, microRNA gene regulation, and institutional economics.",
-      whyInNewsBn: "রয়্যাল সুইডিশ অ্যাকাডেমি কৃত্রিম নিউরাল নেটওয়ার্ক, প্রোটিন গঠন নির্ণয় (AlphaFold), মাইক্রো-আরএনএ (microRNA) এবং প্রাতিষ্ঠানিক অর্থনীতির গবেষণায় নোবেল পুরস্কার ঘোষণা করেছে।",
-      examPointsEn: [
-        "Nobel Prize in Literature: South Korean author Han Kang ('for her intense poetic prose that confronts historical traumas'; famous novel: 'The Vegetarian') — first Asian woman to win the Literature Nobel.",
-        "Nobel Peace Prize: Japanese grassroots organization 'Nihon Hidankyo' (confederation of atomic bomb survivors / Hibakusha of Hiroshima and Nagasaki).",
-        "Economic Sciences (Sveriges Riksbank Prize): Daron Acemoglu, Simon Johnson, and James A. Robinson for studies of how inclusive vs. extractive colonial institutions affect national prosperity (famous book: 'Why Nations Fail').",
-        "Physiology or Medicine: Victor Ambros and Gary Ruvkun for the discovery of microRNA and its role in post-transcriptional gene regulation.",
-      ],
-      examPointsBn: [
-        "সাহিত্যে নোবেল: দক্ষিণ কোরিয়ার লেখিকা হান কাং (Han Kang — প্রথম এশীয় মহিলা হিসেবে সাহিত্যে নোবেল; বিখ্যাত উপন্যাস: 'The Vegetarian')।",
-        "শান্তিতে নোবেল: জাপানের পরমাণু বোমা হামলা থেকে বেঁচে যাওয়া মানুষদের সংগঠন 'নিহন হিদানকিও' (Nihon Hidankyo)।",
-        "অর্থনীতিতে নোবেল: ড্যারন আসেমোগ্লু, সাইমন জনসন এবং জেমস এ. রবিনসন (বিখ্যাত গ্রন্থ: 'Why Nations Fail')।",
-        "চিকিৎসাবিজ্ঞানে নোবেল: ভিক্টর অ্যামব্রোস এবং গ্যারি রুভকুন (microRNA আবিষ্কারের জন্য)।",
-      ],
-      staticGkLinkEn: "Bengal's Nobel Laureates & Connections: Rabindranath Tagore (Literature, 1913 — 'Gitanjali', 1st Asian Nobel laureate), Sir Ronald Ross (Medicine, 1902 — discovered malaria parasite lifecycle in Kolkata), C.V. Raman (Physics, 1930 — worked at IACS Kolkata), Mother Teresa (Peace, 1979), Amartya Sen (Economics, 1998), and Abhijit Vinayak Banerjee (Economics, 2019).",
-      staticGkLinkBn: "রবীন্দ্রনাথ ঠাকুর (১৯১৩, সাহিত্য), অমর্ত্য সেন (১৯৯৮, অর্থনীতি) এবং অভিজিৎ বিনায়ক বন্দ্যোপাধ্যায় (২০১৯, অর্থনীতি) নোবেল পুরস্কারে ভূষিত হয়েছেন।",
-      examTrapEn: "Trap: Physics Nobel went to John Hopfield & Geoffrey Hinton (foundational Machine Learning), while Chemistry Nobel went to David Baker, Demis Hassabis & John Jumper (AlphaFold protein prediction).",
-      examTrapBn: "সতর্কতা: পদার্থবিদ্যায় নোবেল পেয়েছেন হপফিল্ড ও হিন্টন (নিউরাল নেটওয়ার্ক), আর রসায়নে পেয়েছেন ডেভিড বেকার, ডেমিস হাসাবিস ও জন জাম্পার (প্রোটিন গঠন ও AlphaFold)।",
-    },
-    {
-      id: "pscwb-pool-10",
-      category: "National & International",
-      headlineEn: "51st Chief Justice of India (Justice Sanjiv Khanna) & Constitutional Provisions of Supreme Court (Articles 124–147)",
-      headlineBn: "ভারতের ৫১তম প্রধান বিচারপতি (বিচারপতি সঞ্জীব খান্না) এবং সুপ্রিম কোর্টের সাংবিধানিক ধারা (ধারা ১২৪–১৪৭)",
-      sourceTag: "PIB Law & Justice · WBCS Polity",
-      whyInNewsEn: "President Droupadi Murmu appointed Justice Sanjiv Khanna as the 51st Chief Justice of India (CJI) under Article 124(2) of the Constitution, succeeding the 50th CJI Justice D.Y. Chandrachud.",
-      whyInNewsBn: "রাষ্ট্রপতি দ্রৌপদী মুর্মু সংবিধানের ১২৪(২) নং ধারা অনুযায়ী বিচারপতি সঞ্জীব খান্নাকে ভারতের ৫১তম প্রধান বিচারপতি হিসেবে নিযুক্ত করেছেন।",
-      examPointsEn: [
-        "Supreme Court of India is governed by Part V, Chapter IV of the Constitution (Articles 124 to 147); inaugurated on 28 January 1950 (succeeding the Federal Court of India set up under the Government of India Act, 1935).",
-        "First Chief Justice of India (1950–51): Justice Harilal Jekisundas Kania; First Bengali Chief Justice of India: Justice Bijan Kumar Mukherjea (4th CJI, 1954–56).",
-        "Other notable Bengali CJIs include Justice Sudhi Ranjan Das (5th CJI), Justice Amal Kumar Sarkar (8th CJI), Justice A.N. Ray (14th CJI), Justice Sabyasachi Mukharji (20th CJI), and Justice Altamas Kabir (39th CJI).",
-        "Supreme Court judges hold office until the age of 65 years (Article 124(2)), whereas High Court judges hold office until the age of 62 years (Article 217 — raised from 60 to 62 by the 15th Amendment, 1963).",
-      ],
-      examPointsBn: [
-        "ভারতের সুপ্রিম কোর্ট সংবিধানের ৫ম অংশের ১২৪ থেকে ১৪৭ নং ধারার অধীনে পরিচালিত হয় (উদ্বোধন: ২৮ জানুয়ারি ১৯৫০)।",
-        "ভারতের প্রথম প্রধান বিচারপতি: বিচারপতি হরিলাল জে. কানিয়া; প্রথম বাঙালি প্রধান বিচারপতি: বিচারপতি বিজন কুমার মুখোপাধ্যায় (৪র্থ CJI)।",
-        "সুপ্রিম কোর্টের বিচারপতিদের অবসরের বয়স ৬৫ বছর (ধারা ১২৪), আর হাইকোর্টের বিচারপতিদের অবসরের বয়স ৬২ বছর (ধারা ২১৭ — ১৫তম সংশোধনী দ্বারা ৬০ থেকে বাড়িয়ে ৬২ করা হয়)।",
-        "এখন পর্যন্ত সুপ্রিম কোর্টে কোনো মহিলা প্রধান বিচারপতি (CJI) হননি; সুপ্রিম কোর্টের প্রথম মহিলা বিচারপতি ছিলেন বিচারপতি ফাতিমা বিবি (১৯৮৯)।",
-      ],
-      staticGkLinkEn: "Calcutta High Court (established on 1 July 1862 under the Indian High Courts Act, 1861) is the OLDEST High Court in India; its first Chief Justice was Sir Barnes Peacock and first Indian permanent judge was Justice Sambhunath Pandit.",
-      staticGkLinkBn: "১৮৬২ সালের ১ জুলাই প্রতিষ্ঠিত কলকাতা হাইকোর্ট ভারতের প্রাচীনতম হাইকোর্ট (প্রথম প্রধান বিচারপতি: স্যার বার্নস পিকক; প্রথম ভারতীয় বিচারপতি: শম্ভুনাথ পণ্ডিত)।",
-      examTrapEn: "Trap: Supreme Court of Judicature at Fort William (Calcutta) was set up in 1774 under Regulating Act 1773 (Sir Elijah Impey), whereas Calcutta High Court was set up in 1862.",
-      examTrapBn: "সতর্কতা: কলকাতার ফোর্ট উইলিয়ামে সুপ্রিম কোর্ট স্থাপিত হয় ১৭৭৪ সালে (রেগুলেটিং অ্যাক্ট ১৭৭৩), আর কলকাতা হাইকোর্ট স্থাপিত হয় ১৮৬২ সালে।",
-    },
-    {
-      id: "pscwb-pool-11",
-      category: "West Bengal Special",
-      headlineEn: "Syama Prasad Mookerjee Port (Kolkata–Haldia), Tajpur Deep-Sea Port & National Waterway-1 (Ganga–Bhagirathi–Hooghly)",
-      headlineBn: "শ্যামাপ্রসাদ মুখার্জি বন্দর (কলকাতা-হলদিয়া), তাজপুর গভীর সমুদ্র বন্দর এবং জাতীয় জলপথ-১ (NW-1)",
-      sourceTag: "Ministry of Ports, Shipping & Waterways · WB Geography",
-      whyInNewsEn: "Syama Prasad Mookerjee Port (Kolkata) expanded multi-modal cargo operations along National Waterway-1 (Haldia to Varanasi) and Indo-Bangladesh Protocol Route.",
-      whyInNewsBn: "কলকাতার শ্যামাপ্রসাদ মুখার্জি বন্দর জাতীয় জলপথ-১ (হলদিয়া থেকে বারাণসী) এবং ইন্দো-বাংলাদেশ প্রোটোকল রুটে পণ্য পরিবহণ পরিকাঠামো সম্প্রসারণ করেছে।",
-      examPointsEn: [
-        "Kolkata Port (commissioned in 1870; renamed Syama Prasad Mookerjee Port in June 2020 on its 150th anniversary) is India's ONLY major riverine port, situated ~203 km inland on the Hooghly River.",
-        "Comprises two dock systems: Kolkata Dock System (KDS — Kidderpore & Netaji Subhas Docks) on the eastern bank and Haldia Dock Complex (HDC, Purba Medinipur) at the confluence of the Haldi and Hooghly rivers.",
-        "National Waterway-1 (NW-1, declared in 1986) is India's longest operational national waterway (1,620 km), connecting Haldia (West Bengal) to Prayagraj/Varanasi along the Ganga–Bhagirathi–Hooghly river system ('Jal Marg Vikas Project').",
-        "Farakka Barrage (Murshidabad district, commissioned in 1975, length ~2.24 km) diverts 40,000 cusecs of Ganga water into the Bhagirathi–Hooghly river to flush silt and keep Kolkata Port navigable.",
-      ],
-      examPointsBn: [
-        "কলকাতা বন্দর (১৮৭০ সালে চালু; ২০২০ সালে নামকরণ 'শ্যামাপ্রসাদ মুখার্জি বন্দর') ভারতের একমাত্র প্রধান নদী বন্দর (Riverine Major Port)।",
-        "এর দুটি ডক ব্যবস্থা রয়েছে: কলকাতা ডক সিস্টেম (খিদিরপুর ও নেতাজি সুভাষ ডক) এবং হলদিয়া ডক কমপ্লেক্স (হলদি ও হুগলি নদীর সঙ্গমস্থলে, পূর্ব মেদিনীপুর)।",
-        "জাতীয় জলপথ-১ (NW-1, দৈর্ঘ্য ১,৬২০ কিমি) গঙ্গা-ভাগীরথী-হুগলি নদীপথে পশ্চিমবঙ্গের হলদিয়া থেকে উত্তরপ্রদেশের প্রয়াগরাজ পর্যন্ত বিস্তৃত।",
-        "১৯৭৫ সালে চালু হওয়া ফারাক্কা ব্যারাজ (মুর্শিদাবাদ) কলকাতা বন্দরের নাব্যতা বজায় রাখতে গঙ্গা থেকে ভাগীরথী নদীতে জল প্রবাহিত করে।",
-      ],
-      staticGkLinkEn: "Haldi River is formed by the confluence of the Kangsabati (Kasai) and Keleghai rivers in Medinipur.",
-      staticGkLinkBn: "কংসাবতী (কঁসাই) ও কেলেঘাই নদীর মিলিত প্রবাহের নাম 'হলদি নদী'।",
-      examTrapEn: "Trap: Rupnarayan River = Dwarakeswar + Shilabati; Haldi River = Kangsabati + Keleghai.",
-      examTrapBn: "সতর্কতা: রূপনারায়ণ নদী = দ্বারকেশ্বর + শিলাবতী; আর হলদি নদী = কংসাবতী + কেলেঘাই।",
-    },
-    {
-      id: "pscwb-pool-12",
-      category: "Ranks, Reports & Indices",
-      headlineEn: "Global Hunger Index (GHI), World Happiness Report & RBI Monetary Policy Committee (Section 45ZB)",
-      headlineBn: "গ্লোবাল হাঙ্গার ইনডেক্স (GHI), বিশ্ব সুখ সূচক এবং আরবিআই-এর মুদ্রানীতি কমিটি (MPC)",
-      sourceTag: "GKToday Economy & Reports · RBI",
-      whyInNewsEn: "Concern Worldwide and Welthungerhilfe released the Global Hunger Index (GHI), while the Government of India reconstituted the external members of the RBI Monetary Policy Committee (MPC).",
-      whyInNewsBn: "গ্লোবাল হাঙ্গার ইনডেক্স (GHI) প্রকাশিত হয়েছে এবং ভারত সরকার আরবিআই-এর ৬-সদস্যের মুদ্রানীতি কমিটির (MPC) বহিরাগত সদস্যদের পুনর্গঠন করেছে।",
-      examPointsEn: [
-        "Global Hunger Index (GHI) is published jointly by Concern Worldwide (Ireland) and Welthungerhilfe (Germany) based on 4 indicators: Undernourishment, Child Stunting, Child Wasting, and Child Mortality.",
-        "Monetary Policy Committee (MPC) was constituted in 2016 under Section 45ZB of the RBI Act, 1934 (on the recommendation of the Urjit Patel Committee) to maintain CPI inflation at 4% (±2% tolerance band: 2% to 6%).",
-        "MPC has 6 members: 3 from RBI (Governor as ex-officio Chairperson, Deputy Governor in charge of Monetary Policy, and 1 RBI officer) + 3 external members appointed by the Central Government for a 4-year term.",
-        "World Happiness Report is published annually on 20 March by the UN Sustainable Development Solutions Network (SDSN); Finland topped for the 7th consecutive year.",
-      ],
-      examPointsBn: [
-        "গ্লোবাল হাঙ্গার ইনডেক্স যৌথভাবে প্রকাশ করে আয়ারল্যান্ডের Concern Worldwide এবং জার্মানির Welthungerhilfe (৪টি সূচকের ভিত্তিতে)।",
-        "উর্জিত প্যাটেল কমিটির সুপারিশে ১৯৩৪ সালের আরবিআই আইনের 45ZB ধারা অনুযায়ী ২০১৬ সালে ৬-সদস্যের মুদ্রানীতি কমিটি (MPC) গঠিত হয়।",
-        "MPC-এর লক্ষ্য খুচরো মুদ্রাস্ফীতি (CPI Inflation) ৪% স্তরে রাখা (সহনশীলতার সীমা ২% থেকে ৬%)।",
-        "বিশ্ব সুখ সূচকে (World Happiness Report) ফিনল্যান্ড টানা সপ্তমবার প্রথম স্থান অধিকার করেছে।",
-      ],
-      staticGkLinkEn: "Consumer Price Index (CPI Combined) is released monthly by the National Statistical Office (NSO) under MoSPI (Base Year: 2012 = 100).",
-      staticGkLinkBn: "জাতীয় পরিসংখ্যান কার্যালয় (NSO) প্রতি মাসে ভোক্তা মূল্য সূচক বা CPI প্রকাশ করে (ভিত্তিবর্ষ ২০১২)।",
-      examTrapEn: "Trap: Global Hunger Index is NOT published by FAO or UNDP — it is published by Concern Worldwide & Welthungerhilfe.",
-      examTrapBn: "সতর্কতা: গ্লোবাল হাঙ্গার ইনডেক্স রাষ্ট্রপুঞ্জের FAO বা UNDP প্রকাশ করে না, এটি প্রকাশ করে Concern Worldwide ও Welthungerhilfe।",
-    },
-  ];
 
 
   const deletedDateRows = await queryClient<Array<{ edition_date: string }>>`
@@ -1955,29 +1684,29 @@ async function seedFullYearClerkshipArchive(): Promise<void> {
         ${ym.summaryEn},
         ${ym.summaryBn},
         ${JSON.stringify([
-          "https://www.gktoday.in/current-affairs/",
-          "https://www.pyqarena.com/",
-          "https://pib.gov.in",
-          "https://wb.gov.in",
-        ])}::jsonb,
+      "https://www.gktoday.in/current-affairs/",
+      "https://www.pyqarena.com/",
+      "https://pib.gov.in",
+      "https://wb.gov.in",
+    ])}::jsonb,
         ${JSON.stringify([
-          {
-            stepNumber: 1,
-            agentRole: "Web-Scout & Nested-Page Grounding Agent",
-            actionSummary: `Compiled unique PSCWB topics for ${ym.editionDate} (${meta.monthLabelEn}) with zero cross-date duplication`,
-            status: "completed",
-            durationMs: 480,
-            details: "Verified unique headlines across all stored dates in PostgreSQL.",
-          },
-          {
-            stepNumber: 2,
-            agentRole: "Monthly Category Classifier Agent",
-            actionSummary: "Classified topics into WB Special, Polity, Economy, Science, Sports, Awards, Defence & GI Tags",
-            status: "completed",
-            durationMs: 340,
-            details: "Prepared structured category buckets for Monthly Capsule PDF generation.",
-          },
-        ])}::jsonb,
+      {
+        stepNumber: 1,
+        agentRole: "Web-Scout & Nested-Page Grounding Agent",
+        actionSummary: `Compiled unique PSCWB topics for ${ym.editionDate} (${meta.monthLabelEn}) with zero cross-date duplication`,
+        status: "completed",
+        durationMs: 480,
+        details: "Verified unique headlines across all stored dates in PostgreSQL.",
+      },
+      {
+        stepNumber: 2,
+        agentRole: "Monthly Category Classifier Agent",
+        actionSummary: "Classified topics into WB Special, Polity, Economy, Science, Sports, Awards, Defence & GI Tags",
+        status: "completed",
+        durationMs: 340,
+        details: "Prepared structured category buckets for Monthly Capsule PDF generation.",
+      },
+    ])}::jsonb,
         ${JSON.stringify(ym.topics)}::jsonb,
         ${JSON.stringify(ym.mcqs)}::jsonb,
         ${ym.mnemonicsEn},
@@ -2667,7 +2396,7 @@ export async function runAutonomousCurrentAffairsAgent(params: {
     ...crawled.crawledUrls,
   ]);
 
-  let searchModelUsed = "gemini-3.8-flash";
+  let searchModelUsed = "gemini-4-hydrogen";
   let lastGeminiError = "";
 
   try {
@@ -3079,14 +2808,34 @@ MANDATORY EXAM-STANDARD DEPTH & QUALITY RULES:
     model: string;
   }> = [];
 
+  const dedupDebugRows: Array<{
+    headline: string;
+    category: string;
+    maxCosine: number;
+    status: string;
+    model: string;
+  }> = [];
+
   for (let i = 0; i < lexicalSurvivors.length; i++) {
     if (newUniqueTopics.length >= missingCount) break;
     const candidate = lexicalSurvivors[i];
     const vec = survivorEmbeddings[i];
 
-    const isSemanticDuplicate = storedVectors.some(
-      (existingVec) => computeRawCosineSimilarity(vec.values, existingVec) > 0.86
-    );
+    let maxCosine = 0;
+    for (const existingVec of storedVectors) {
+      const sim = computeRawCosineSimilarity(vec.values, existingVec);
+      if (sim > maxCosine) maxCosine = sim;
+    }
+
+    const isSemanticDuplicate = maxCosine > 0.86;
+    dedupDebugRows.push({
+      headline: candidate.headlineEn.slice(0, 62),
+      category: candidate.category,
+      maxCosine: Number(maxCosine.toFixed(4)),
+      status: isSemanticDuplicate ? "DROPPED (>0.86)" : "ACCEPTED",
+      model: vec.model,
+    });
+
     if (isSemanticDuplicate) {
       droppedDuplicatesCount++;
       continue;
@@ -3104,6 +2853,12 @@ MANDATORY EXAM-STANDARD DEPTH & QUALITY RULES:
       model: vec.model,
     });
   }
+
+  logVectorDebug(
+    "DEDUP",
+    `Edition ${editionDate}: checked ${lexicalSurvivors.length} candidates against ${existingVectorRows.length} stored vectors -> accepted ${newUniqueTopics.length}, dropped ${droppedDuplicatesCount}`,
+    dedupDebugRows
+  );
 
   // Top-Up Pass: If after lexical & vector deduplication total topics is still < 12 (e.g. 9 or 10),
   // run one fast supplemental extraction batch so every edition reliably has 12 to 14 topics!
@@ -3459,6 +3214,184 @@ const RunAgentBodySchema = z.object({
 const ClassifyMonthBodySchema = z.object({
   monthKey: z.string().regex(/^\d{4}-\d{2}$/),
 });
+
+const StartBackgroundJobBodySchema = z.object({
+  mode: z.enum(["month_batch_fill", "date_range"]),
+  monthKey: z
+    .string()
+    .regex(/^\d{4}-\d{2}$/)
+    .optional(),
+  fromDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  toDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+});
+
+export interface CaBackgroundJob {
+  id: string;
+  label: string;
+  mode: "month_batch_fill" | "date_range";
+  monthKey?: string;
+  fromDate: string;
+  toDate: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  totalDatesInRange: number;
+  skippedExistingDates: string[];
+  queuedDates: string[];
+  completedDates: string[];
+  failedDates: Array<{ date: string; reason: string }>;
+  currentDate: string | null;
+  progressPct: number;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  message: string;
+}
+
+const caBackgroundJobs = new Map<string, CaBackgroundJob>();
+const caBackgroundCancelRequested = new Set<string>();
+
+function pruneOldBackgroundJobs(): void {
+  if (caBackgroundJobs.size <= 20) return;
+  const entries = Array.from(caBackgroundJobs.values()).sort((a, b) =>
+    b.startedAt.localeCompare(a.startedAt)
+  );
+  for (const job of entries.slice(20)) {
+    if (job.status !== "running") {
+      caBackgroundJobs.delete(job.id);
+      caBackgroundCancelRequested.delete(job.id);
+    }
+  }
+}
+
+/**
+ * Enumerates all ISO dates (YYYY-MM-DD) between fromIso and toIso inclusive,
+ * capped at todayIso and returned newest-first so recent dates appear first in the UI.
+ */
+function enumerateIsoDateRangeDesc(
+  fromIso: string,
+  toIso: string,
+  todayIso: string
+): string[] {
+  const effectiveTo = toIso > todayIso ? todayIso : toIso;
+  if (fromIso > effectiveTo) return [];
+
+  const [fy, fm, fd] = fromIso.split("-").map(Number);
+  const [ty, tm, td] = effectiveTo.split("-").map(Number);
+  const startMs = Date.UTC(fy, fm - 1, fd);
+  const endMs = Date.UTC(ty, tm - 1, td);
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || startMs > endMs) {
+    return [];
+  }
+
+  const dates: string[] = [];
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  for (let ms = endMs; ms >= startMs; ms -= DAY_MS) {
+    const dt = new Date(ms);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(dt.getUTCDate()).padStart(2, "0");
+    dates.push(`${y}-${m}-${d}`);
+    if (dates.length >= 366) break;
+  }
+  return dates;
+}
+
+function runCaBackgroundJobAsync(jobId: string, actorLabel: string): void {
+  setImmediate(() => {
+    void (async () => {
+      const job = caBackgroundJobs.get(jobId);
+      if (!job) return;
+
+      const totalQueued = job.queuedDates.length;
+      if (totalQueued === 0) {
+        job.status = "completed";
+        job.progressPct = 100;
+        job.currentDate = null;
+        job.finishedAt = new Date().toISOString();
+        job.updatedAt = job.finishedAt;
+        job.message = `All ${job.totalDatesInRange} date(s) already exist in DB — existing Current Affairs preserved.`;
+        return;
+      }
+
+      for (let i = 0; i < totalQueued; i++) {
+        if (caBackgroundCancelRequested.has(jobId)) {
+          job.status = "cancelled";
+          job.currentDate = null;
+          job.finishedAt = new Date().toISOString();
+          job.updatedAt = job.finishedAt;
+          job.message = `Stopped by user after completing ${job.completedDates.length} of ${totalQueued} day(s). Existing & generated topics remain saved in DB.`;
+          caBackgroundCancelRequested.delete(jobId);
+          return;
+        }
+
+        const dateStr = job.queuedDates[i];
+        job.currentDate = dateStr;
+        job.updatedAt = new Date().toISOString();
+        job.message = `Generating ${dateStr} (${i + 1} of ${totalQueued})… Existing DB records preserved.`;
+
+        try {
+          await queryClient`
+            DELETE FROM current_affairs_deleted_dates
+            WHERE edition_date = ${dateStr}
+          `;
+          // forceRegenerate: false guarantees any existing topics in DB are NEVER replaced
+          const res = await runAutonomousCurrentAffairsAgent({
+            editionDate: dateStr,
+            targetTopicCount: 14,
+            forceRegenerate: false,
+            actorName: actorLabel,
+          });
+          if (res.topicsCount > 0 || res.alreadyComplete) {
+            job.completedDates.push(dateStr);
+            caAutoScheduler.lastAutoRunAt = new Date().toISOString();
+            caAutoScheduler.lastAutoCollectedDate = dateStr;
+            caAutoScheduler.totalAutoRunsCount += 1;
+          } else {
+            job.failedDates.push({
+              date: dateStr,
+              reason: res.errorDetail || "Returned 0 exam-oriented topics.",
+            });
+          }
+        } catch (err) {
+          job.failedDates.push({
+            date: dateStr,
+            reason: summarizeGeminiErrorReason(
+              err instanceof Error ? err.message : String(err)
+            ),
+          });
+        }
+
+        const processed = job.completedDates.length + job.failedDates.length;
+        job.progressPct = Math.min(99, Math.round((processed / totalQueued) * 100));
+        job.updatedAt = new Date().toISOString();
+      }
+
+      job.currentDate = null;
+      job.progressPct = 100;
+      job.finishedAt = new Date().toISOString();
+      job.updatedAt = job.finishedAt;
+      if (job.completedDates.length === 0 && job.failedDates.length > 0) {
+        job.status = "failed";
+        job.message = `Failed for ${job.failedDates.length} date(s): ${job.failedDates[0]?.reason || "Model error"}`;
+      } else {
+        job.status = "completed";
+        const skipNote =
+          job.skippedExistingDates.length > 0
+            ? ` · ${job.skippedExistingDates.length} existing day(s) preserved`
+            : "";
+        const failNote =
+          job.failedDates.length > 0 ? ` · ${job.failedDates.length} failed` : "";
+        job.message = `Completed ${job.completedDates.length}/${totalQueued} day(s)${skipNote}${failNote}.`;
+      }
+      caBackgroundCancelRequested.delete(jobId);
+    })();
+  });
+}
 
 export const currentAffairsRoutes: FastifyPluginAsync = async (fastify) => {
   await ensureCurrentAffairsSchema();
@@ -3943,6 +3876,201 @@ export const currentAffairsRoutes: FastifyPluginAsync = async (fastify) => {
       scheduler: caAutoScheduler,
     };
   });
+
+  /**
+   * POST /current-affairs/jobs/start (Admin Only)
+   * Starts a non-blocking background generation job for either:
+   * - mode: "month_batch_fill" (fills missing/incomplete days of a month)
+   * - mode: "date_range" (fills missing/incomplete days between fromDate and toDate)
+   * NEVER replaces existing Current Affairs already stored in the DB.
+   */
+  fastify.post("/jobs/start", { preHandler: [requireAdmin] }, async (request, reply) => {
+    const user = (await loadSessionUser(request))!;
+    const rawBody = parseRequestBodyObject(request.body);
+    const parsed = StartBackgroundJobBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "Invalid generation parameters. Provide a valid monthKey or fromDate/toDate range.",
+      });
+    }
+
+    const todayIso = getTodayIso();
+    const { mode, monthKey, fromDate: reqFrom, toDate: reqTo } = parsed.data;
+
+    let fromDate = "";
+    let toDate = "";
+    let label = "";
+    let resolvedMonthKey: string | undefined;
+
+    if (mode === "month_batch_fill") {
+      const targetMk = monthKey || todayIso.slice(0, 7);
+      if (targetMk > todayIso.slice(0, 7)) {
+        return reply.status(400).send({
+          error: `Cannot generate Current Affairs for a future month (${targetMk}).`,
+        });
+      }
+      // Prevent duplicate concurrent batch fill for the same month
+      const existingRunning = Array.from(caBackgroundJobs.values()).find(
+        (j) => j.status === "running" && j.mode === "month_batch_fill" && j.monthKey === targetMk
+      );
+      if (existingRunning) {
+        return reply.status(200).send({
+          alreadyRunning: true,
+          job: existingRunning,
+        });
+      }
+
+      const [yStr, mStr] = targetMk.split("-");
+      const daysInMonth = new Date(Number(yStr), Number(mStr), 0).getDate();
+      const endDayIso = `${targetMk}-${String(daysInMonth).padStart(2, "0")}`;
+      fromDate = `${targetMk}-01`;
+      toDate = endDayIso > todayIso ? todayIso : endDayIso;
+      resolvedMonthKey = targetMk;
+      const meta = deriveMonthMeta(fromDate);
+      label = `Batch Fill: ${meta.monthLabelEn}`;
+    } else {
+      if (!reqFrom || !reqTo) {
+        return reply.status(400).send({
+          error: "Please select both From Date and To Date.",
+        });
+      }
+      const orderedFrom = reqFrom <= reqTo ? reqFrom : reqTo;
+      const orderedTo = reqFrom <= reqTo ? reqTo : reqFrom;
+      if (orderedFrom > todayIso) {
+        return reply.status(400).send({
+          error: `From Date (${orderedFrom}) cannot be in the future (Today: ${todayIso}).`,
+        });
+      }
+      fromDate = orderedFrom;
+      toDate = orderedTo > todayIso ? todayIso : orderedTo;
+      label = `Date Range: ${fromDate} → ${toDate}`;
+    }
+
+    const allDatesDesc = enumerateIsoDateRangeDesc(fromDate, toDate, todayIso);
+    if (allDatesDesc.length === 0) {
+      return reply.status(400).send({
+        error: "No valid past or present dates found in the selected range.",
+      });
+    }
+
+    const existingRows = await queryClient<
+      Array<{ edition_date: string; topics_json: CaTopicItem[] }>
+    >`
+      SELECT edition_date, topics_json
+      FROM current_affairs_editions
+      WHERE edition_date >= ${fromDate} AND edition_date <= ${toDate}
+    `;
+
+    const existingTopicCounts = new Map<string, number>();
+    for (const row of existingRows) {
+      const validCount = Array.isArray(row.topics_json)
+        ? row.topics_json.filter(
+            (t) => (t?.headlineEn || "").trim() && !isLegacyStaticSupplementTopic(t)
+          ).length
+        : 0;
+      existingTopicCounts.set(row.edition_date, validCount);
+    }
+
+    const skippedExistingDates: string[] = [];
+    const partialDates: string[] = [];
+    const emptyDates: string[] = [];
+
+    for (const d of allDatesDesc) {
+      const count = existingTopicCounts.get(d) || 0;
+      if (count >= 12) {
+        skippedExistingDates.push(d);
+      } else if (count > 0) {
+        partialDates.push(d);
+      } else {
+        emptyDates.push(d);
+      }
+    }
+
+    // Prioritize empty dates & partial dates (newest first within each group)
+    const queuedDates = [...emptyDates, ...partialDates].sort((a, b) =>
+      b.localeCompare(a)
+    );
+
+    pruneOldBackgroundJobs();
+    const jobId = `ca-job-${randomUUID().slice(0, 8)}`;
+    const nowIso = new Date().toISOString();
+    const job: CaBackgroundJob = {
+      id: jobId,
+      label,
+      mode,
+      monthKey: resolvedMonthKey,
+      fromDate,
+      toDate,
+      status: queuedDates.length > 0 ? "running" : "completed",
+      totalDatesInRange: allDatesDesc.length,
+      skippedExistingDates,
+      queuedDates,
+      completedDates: [],
+      failedDates: [],
+      currentDate: queuedDates[0] || null,
+      progressPct: queuedDates.length > 0 ? 2 : 100,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      finishedAt: queuedDates.length > 0 ? null : nowIso,
+      message:
+        queuedDates.length > 0
+          ? `Started generating ${queuedDates.length} day(s) in background (${skippedExistingDates.length} existing day(s) preserved).`
+          : `All ${allDatesDesc.length} day(s) in this range already have complete Current Affairs stored in DB.`,
+    };
+
+    caBackgroundJobs.set(jobId, job);
+
+    if (queuedDates.length > 0) {
+      const actorLabel =
+        mode === "month_batch_fill"
+          ? `Background Batch Fill (${user.fullName || user.role})`
+          : `Background Date-Range Agent (${user.fullName || user.role})`;
+      runCaBackgroundJobAsync(jobId, actorLabel);
+    }
+
+    return reply.status(202).send({
+      alreadyRunning: false,
+      job,
+    });
+  });
+
+  /**
+   * GET /current-affairs/jobs/status
+   * Returns active and recent background generation jobs so the UI can show
+   * live non-blocking progress without freezing the page.
+   */
+  fastify.get("/jobs/status", { preHandler: [requireUser] }, async () => {
+    const jobs = Array.from(caBackgroundJobs.values())
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+      .slice(0, 8);
+    const activeCount = jobs.filter((j) => j.status === "running").length;
+    return {
+      jobs,
+      activeCount,
+    };
+  });
+
+  /**
+   * POST /current-affairs/jobs/:jobId/cancel (Admin Only)
+   * Requests graceful stop of a running background generation job between dates.
+   */
+  fastify.post(
+    "/jobs/:jobId/cancel",
+    { preHandler: [requireAdmin] },
+    async (request, reply) => {
+      const { jobId } = request.params as { jobId: string };
+      const job = caBackgroundJobs.get(jobId);
+      if (!job) {
+        return reply.status(404).send({ error: "Background job not found." });
+      }
+      if (job.status === "running") {
+        caBackgroundCancelRequested.add(jobId);
+        job.message = `Stopping after current date (${job.currentDate || "finishing"})… Saved topics remain in DB.`;
+        job.updatedAt = new Date().toISOString();
+      }
+      return { job };
+    }
+  );
 
   /**
    * POST /current-affairs/:id/download
@@ -4558,23 +4686,23 @@ Synthesize ONE complete Bilingual (English + Bengali / বাংলা) Current 
             ? manualPoints
             : rawFileText
               ? rawFileText
-                  .split(/\n|\./)
-                  .map((s) => s.trim())
-                  .filter((s) => s.length > 15)
-                  .slice(0, 4)
+                .split(/\n|\./)
+                .map((s) => s.trim())
+                .filter((s) => s.length > 15)
+                .slice(0, 4)
               : [
-                  `Uploaded resource (${fileName || "Admin Entry"}) indexed for ${editionDate} WBPSC Prelims & Clerkship.`,
-                  `Category: ${resolvedCategory} — High-yield factual pointer for 100-Mark Clerkship & 200-Mark WBCS Prelims.`,
-                  `Verified and added to the ${editionDate} card deck and question bank.`,
-                ],
+                `Uploaded resource (${fileName || "Admin Entry"}) indexed for ${editionDate} WBPSC Prelims & Clerkship.`,
+                `Category: ${resolvedCategory} — High-yield factual pointer for 100-Mark Clerkship & 200-Mark WBCS Prelims.`,
+                `Verified and added to the ${editionDate} card deck and question bank.`,
+              ],
         examPointsBn:
           manualPoints.length > 0
             ? manualPoints
             : [
-                `${editionDate}-এর ডব্লিউবিপিএসসি ক্লার্কশিপ (১০০ নম্বর) এবং ডব্লিউবিসিএস প্রিলিমস (২০০ নম্বর)-এর জন্য সংরক্ষিত।`,
-                `বিভাগ: ${resolvedCategory} — গুরুত্বপূর্ণ তথ্য ও প্রশ্নোত্তর।`,
-                `অ্যাডমিন কর্তৃক সরাসরি কার্ড ডেক এবং প্রশ্নভাণ্ডারে সংযোজিত।`,
-              ],
+              `${editionDate}-এর ডব্লিউবিপিএসসি ক্লার্কশিপ (১০০ নম্বর) এবং ডব্লিউবিসিএস প্রিলিমস (২০০ নম্বর)-এর জন্য সংরক্ষিত।`,
+              `বিভাগ: ${resolvedCategory} — গুরুত্বপূর্ণ তথ্য ও প্রশ্নোত্তর।`,
+              `অ্যাডমিন কর্তৃক সরাসরি কার্ড ডেক এবং প্রশ্নভাণ্ডারে সংযোজিত।`,
+            ],
         staticGkLinkEn:
           (body.staticGkLinkEn || "").trim() ||
           `Syllabus Hook: ${resolvedCategory} — WBPSC Clerkship & WBCS General Studies.`,
@@ -4742,10 +4870,10 @@ Synthesize ONE complete Bilingual (English + Bengali / বাংলা) Current 
           ${finalTopic.whyInNewsEn},
           ${finalTopic.whyInNewsBn},
           ${JSON.stringify(
-            existing?.source_urls?.length
-              ? existing.source_urls
-              : ["https://www.gktoday.in/current-affairs/", "https://pib.gov.in"]
-          )}::jsonb,
+        existing?.source_urls?.length
+          ? existing.source_urls
+          : ["https://www.gktoday.in/current-affairs/", "https://pib.gov.in"]
+      )}::jsonb,
           ${JSON.stringify(updatedTrace)}::jsonb,
           ${JSON.stringify(updatedTopics)}::jsonb,
           ${JSON.stringify(updatedMcqs)}::jsonb,
@@ -5051,7 +5179,19 @@ Synthesize ONE complete Bilingual (English + Bengali / বাংলা) Current 
         extractedTextHint: body.extractedTextHint,
       });
 
-      // 2. Compute embeddings for each chunk (`gemini-embedding-2-preview` with deterministic L2 fallback)
+      logVectorDebug(
+        "CHUNK",
+        `Uploaded "${docTitle}" (${fileFormat}) -> extracted ${extracted.chunks.length} chunks`,
+        extracted.chunks.map((ch, idx) => ({
+          chunkIndex: idx + 1,
+          category: ch.category,
+          headline: ch.headlineEn.slice(0, 62),
+          chars: ch.contentEn.length,
+          facts: ch.keyFacts.length,
+        }))
+      );
+
+      // 2. Compute embeddings for each chunk (`gemini-embedding-2` with deterministic L2 fallback)
       const chunksWithEmbeddings = await Promise.all(
         extracted.chunks.map(async (ch) => {
           const textForEmbedding = `${ch.category} | ${ch.headlineEn} | ${ch.headlineBn} | ${ch.contentEn} | ${ch.keyFacts.join("; ")}`;
@@ -5068,7 +5208,7 @@ Synthesize ONE complete Bilingual (English + Bengali / বাংলা) Current 
         new Set(chunksWithEmbeddings.map((c) => c.category))
       );
       const embeddingModelUsed =
-        chunksWithEmbeddings[0]?.embeddingModel || "gemini-embedding-2-preview";
+        chunksWithEmbeddings[0]?.embeddingModel || "gemini-embedding-2";
       const embeddingDimsUsed = chunksWithEmbeddings[0]?.embedding.length || 128;
 
       const [savedDoc] = await queryClient<{ id: string }[]>`
@@ -5130,6 +5270,18 @@ Synthesize ONE complete Bilingual (English + Bengali / বাংলা) Current 
         `;
       }
 
+      logVectorDebug(
+        "STORE",
+        `Stored doc=${savedDoc.id} | model=${embeddingModelUsed} | dims=${embeddingDimsUsed} | chunks=${chunksWithEmbeddings.length}`,
+        chunksWithEmbeddings.map((ch, idx) => ({
+          chunkIndex: idx + 1,
+          category: ch.category,
+          headline: ch.headlineEn.slice(0, 62),
+          dims: ch.embedding.length,
+          vecSample: `[${ch.embedding.slice(0, 4).join(", ")}...]`,
+        }))
+      );
+
       return reply.status(201).send({
         documentId: savedDoc.id,
         title: docTitle,
@@ -5141,6 +5293,14 @@ Synthesize ONE complete Bilingual (English + Bengali / বাংলা) Current 
         embeddingModel: embeddingModelUsed,
         embeddingDims: embeddingDimsUsed,
         categories: categoriesCovered,
+        chunksPreview: chunksWithEmbeddings.map((ch, idx) => ({
+          chunkIndex: idx + 1,
+          category: ch.category,
+          headlineEn: ch.headlineEn,
+          chars: ch.contentEn.length,
+          factsCount: ch.keyFacts.length,
+          dims: ch.embedding.length,
+        })),
       });
     }
   );
@@ -5263,16 +5423,33 @@ Synthesize ONE complete Bilingual (English + Bengali / বাংলা) Current 
           const finalScore = Math.min(0.99, Math.max(0.15, cosSim * 0.65 + kwBoost));
           return {
             chunk: c,
+            rawCosine: Number(cosSim.toFixed(4)),
+            kwBoost: Number(kwBoost.toFixed(4)),
             similarityScore: Number(finalScore.toFixed(3)),
           };
         })
         .sort((a, b) => b.similarityScore - a.similarityScore)
         .slice(0, topK);
 
+      logVectorDebug(
+        "SEARCH",
+        `Query="${rawQuery}" | model=${queryEmbedding.model} | scanned=${filtered.length} chunks | topK=${topK}`,
+        scored.map((item, idx) => ({
+          rank: idx + 1,
+          category: item.chunk.category,
+          headline: item.chunk.headline_en.slice(0, 58),
+          rawCosine: item.rawCosine,
+          kwBoost: item.kwBoost,
+          finalScore: item.similarityScore,
+          scope: item.chunk.scope_label,
+        }))
+      );
+
       return {
         query: rawQuery,
         embeddingModel: queryEmbedding.model,
-        results: scored.map(({ chunk: c, similarityScore }) => ({
+        scannedChunksCount: filtered.length,
+        results: scored.map(({ chunk: c, rawCosine, kwBoost, similarityScore }) => ({
           id: c.id,
           documentId: c.document_id,
           chunkIndex: c.chunk_index,
@@ -5288,6 +5465,7 @@ Synthesize ONE complete Bilingual (English + Bengali / বাংলা) Current 
           targetYear: c.target_year,
           sourcePublisher: c.source_publisher,
           similarityScore,
+          debugScores: { rawCosine, kwBoost, finalScore: similarityScore },
         })),
       };
     }
@@ -5521,38 +5699,47 @@ function buildDeterministicNormalizedEmbedding(text: string, dims = 128): number
   return vec.map((v) => Number((v / norm).toFixed(5)));
 }
 
+const GEMINI_EMBEDDING_MODELS = Array.from(
+  new Set([
+    process.env.GEMINI_EMBEDDING_MODEL || "gemini-embedding-2",
+    "gemini-embedding-2-preview",
+  ])
+);
+
 async function computeTextVectorEmbedding(text: string): Promise<{
   values: number[];
   model: string;
 }> {
-  try {
-    const ai = getGenAIClient();
-    const embedPromise = ai.models.embedContent({
-      model: "gemini-embedding-2-preview",
-      contents: text.slice(0, 2000),
-    });
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("Embedding timeout")), 4500)
-    );
-    const resp = await Promise.race([embedPromise, timeoutPromise]);
-    const rawVals = resp.embeddings?.[0]?.values;
-    if (Array.isArray(rawVals) && rawVals.length > 0) {
-      // Project/slice to 128 normalized dimensions so PostgreSQL JSONB storage and cosine search remain ultra-fast
-      const sliced = rawVals.slice(0, 128);
-      let normSq = 0;
-      for (const v of sliced) normSq += v * v;
-      const norm = Math.sqrt(normSq) || 1;
-      return {
-        values: sliced.map((v) => Number((v / norm).toFixed(5))),
-        model: "gemini-embedding-2-preview",
-      };
+  const ai = getGenAIClient();
+  for (const embedModel of GEMINI_EMBEDDING_MODELS) {
+    try {
+      const embedPromise = ai.models.embedContent({
+        model: embedModel,
+        contents: text.slice(0, 2000),
+      });
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Embedding timeout")), 4500)
+      );
+      const resp = await Promise.race([embedPromise, timeoutPromise]);
+      const rawVals = resp.embeddings?.[0]?.values;
+      if (Array.isArray(rawVals) && rawVals.length > 0) {
+        // Project/slice to 128 normalized dimensions so PostgreSQL JSONB storage and cosine search remain ultra-fast
+        const sliced = rawVals.slice(0, 128);
+        let normSq = 0;
+        for (const v of sliced) normSq += v * v;
+        const norm = Math.sqrt(normSq) || 1;
+        return {
+          values: sliced.map((v) => Number((v / norm).toFixed(5))),
+          model: embedModel,
+        };
+      }
+    } catch {
+      // Try next embedding model candidate
     }
-  } catch {
-    // Fallback to deterministic 128-dim L2-normalized semantic token embedding
   }
   return {
     values: buildDeterministicNormalizedEmbedding(text, 128),
-    model: "gemini-embedding-2-preview (hybrid-128d)",
+    model: "gemini-embedding-2 (hybrid-128d-fallback)",
   };
 }
 
@@ -5625,29 +5812,29 @@ async function extractAndChunkUploadedCaDocument(params: {
     try {
       const parts: any[] = [];
 
-    if (
-      params.fileBase64 &&
-      (params.fileFormat === "PDF" || params.fileFormat === "IMAGE")
-    ) {
-      const cleanBase64 = params.fileBase64.replace(/^data:[^;]+;base64,/, "");
-      // Only attach inlineData if size is reasonable (< 10MB base64)
-      if (cleanBase64.length > 20 && cleanBase64.length < 10 * 1024 * 1024) {
-        parts.push({
-          inlineData: {
-            mimeType:
-              params.fileFormat === "PDF"
-                ? "application/pdf"
-                : params.mimeType.startsWith("image/")
-                  ? params.mimeType
-                  : "image/png",
-            data: cleanBase64,
-          },
-        });
+      if (
+        params.fileBase64 &&
+        (params.fileFormat === "PDF" || params.fileFormat === "IMAGE")
+      ) {
+        const cleanBase64 = params.fileBase64.replace(/^data:[^;]+;base64,/, "");
+        // Only attach inlineData if size is reasonable (< 10MB base64)
+        if (cleanBase64.length > 20 && cleanBase64.length < 10 * 1024 * 1024) {
+          parts.push({
+            inlineData: {
+              mimeType:
+                params.fileFormat === "PDF"
+                  ? "application/pdf"
+                  : params.mimeType.startsWith("image/")
+                    ? params.mimeType
+                    : "image/png",
+              data: cleanBase64,
+            },
+          });
+        }
       }
-    }
 
-    parts.push({
-      text: `You are the WBPSC Current Affairs Vector DB Ingestion & RAG Chunking Agent.
+      parts.push({
+        text: `You are the WBPSC Current Affairs Vector DB Ingestion & RAG Chunking Agent.
 Document Title: "${params.title}"
 Source / Publisher: "${params.sourcePublisher}"
 Scope: "${params.scopeLabel}" (${params.scopeType})
@@ -5661,67 +5848,67 @@ Each chunk MUST include:
 - headlineEn & headlineBn (Bilingual English & Bengali title)
 - contentEn & contentBn (Detailed exam-ready paragraph with dates, articles, schemes, static GK links)
 - keyFacts (3 concise bullet facts)`,
-    });
+      });
 
-    const { response } = await generateContentWithFallback(
-      {
-        contents: [{ role: "user", parts }],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summaryEn: { type: Type.STRING },
-              summaryBn: { type: Type.STRING },
-              chunks: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    category: { type: Type.STRING },
-                    headlineEn: { type: Type.STRING },
-                    headlineBn: { type: Type.STRING },
-                    contentEn: { type: Type.STRING },
-                    contentBn: { type: Type.STRING },
-                    keyFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+      const { response } = await generateContentWithFallback(
+        {
+          contents: [{ role: "user", parts }],
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summaryEn: { type: Type.STRING },
+                summaryBn: { type: Type.STRING },
+                chunks: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      category: { type: Type.STRING },
+                      headlineEn: { type: Type.STRING },
+                      headlineBn: { type: Type.STRING },
+                      contentEn: { type: Type.STRING },
+                      contentBn: { type: Type.STRING },
+                      keyFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    },
+                    required: [
+                      "category",
+                      "headlineEn",
+                      "headlineBn",
+                      "contentEn",
+                      "contentBn",
+                      "keyFacts",
+                    ],
                   },
-                  required: [
-                    "category",
-                    "headlineEn",
-                    "headlineBn",
-                    "contentEn",
-                    "contentBn",
-                    "keyFacts",
-                  ],
                 },
               },
+              required: ["summaryEn", "summaryBn", "chunks"],
             },
-            required: ["summaryEn", "summaryBn", "chunks"],
           },
         },
-      },
-      14000
-    );
-    const parsed = JSON.parse(response.text || "{}");
-    if (Array.isArray(parsed.chunks) && parsed.chunks.length >= 2) {
-      return {
-        summaryEn:
-          parsed.summaryEn ||
-          `Indexed ${parsed.chunks.length} bilingual Current Affairs vector chunks from ${params.fileName} (${params.sourcePublisher} · ${params.scopeLabel}).`,
-        summaryBn:
-          parsed.summaryBn ||
-          `${params.sourcePublisher} (${params.scopeLabel}) থেকে ${toBengaliNumber(parsed.chunks.length)}টি কারেন্ট অ্যাফেয়ার্স ভেক্টর চাঙ্ক সংরক্ষিত হয়েছে।`,
-        chunks: parsed.chunks.map((c: any) => ({
-          category: normalizeCategory(c.category),
-          headlineEn: String(c.headlineEn || params.title),
-          headlineBn: String(c.headlineBn || params.title),
-          contentEn: String(c.contentEn || ""),
-          contentBn: String(c.contentBn || ""),
-          keyFacts: Array.isArray(c.keyFacts)
-            ? c.keyFacts.map((k: any) => String(k))
-            : [],
-        })),
-      };
+        14000
+      );
+      const parsed = JSON.parse(response.text || "{}");
+      if (Array.isArray(parsed.chunks) && parsed.chunks.length >= 2) {
+        return {
+          summaryEn:
+            parsed.summaryEn ||
+            `Indexed ${parsed.chunks.length} bilingual Current Affairs vector chunks from ${params.fileName} (${params.sourcePublisher} · ${params.scopeLabel}).`,
+          summaryBn:
+            parsed.summaryBn ||
+            `${params.sourcePublisher} (${params.scopeLabel}) থেকে ${toBengaliNumber(parsed.chunks.length)}টি কারেন্ট অ্যাফেয়ার্স ভেক্টর চাঙ্ক সংরক্ষিত হয়েছে।`,
+          chunks: parsed.chunks.map((c: any) => ({
+            category: normalizeCategory(c.category),
+            headlineEn: String(c.headlineEn || params.title),
+            headlineBn: String(c.headlineBn || params.title),
+            contentEn: String(c.contentEn || ""),
+            contentBn: String(c.contentBn || ""),
+            keyFacts: Array.isArray(c.keyFacts)
+              ? c.keyFacts.map((k: any) => String(k))
+              : [],
+          })),
+        };
       }
     } catch {
       // Fallback to deterministic chunk extraction below

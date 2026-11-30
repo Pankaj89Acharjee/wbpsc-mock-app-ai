@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Bot,
   Calendar as CalendarIcon,
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CheckCircle2,
@@ -15,6 +17,7 @@ import {
   HelpCircle,
   Image as ImageIcon,
   Layers,
+  Loader2,
   Maximize2,
   Play,
   Power,
@@ -22,6 +25,7 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   X,
@@ -177,6 +181,27 @@ export interface CaVectorStoreStats {
   byScope: Record<string, number>;
 }
 
+export interface CaBackgroundJobDto {
+  id: string;
+  label: string;
+  mode: "month_batch_fill" | "date_range";
+  monthKey?: string;
+  fromDate: string;
+  toDate: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  totalDatesInRange: number;
+  skippedExistingDates: string[];
+  queuedDates: string[];
+  completedDates: string[];
+  failedDates: Array<{ date: string; reason: string }>;
+  currentDate: string | null;
+  progressPct: number;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  message: string;
+}
+
 interface DailyCurrentAffairsTabProps {
   user?: UserDto;
   lang: SupportedLang;
@@ -318,6 +343,56 @@ function buildCalendarDays(monthKey: string): Array<{
   return cells;
 }
 
+function shiftIsoDateDays(baseIso: string, deltaDays: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(baseIso);
+  if (!m) return baseIso;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  const y = dt.getUTCFullYear();
+  const mo = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${mo}-${d}`;
+}
+
+function getOneYearAgoIso(todayIso: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(todayIso);
+  if (!m) return shiftIsoDateDays(todayIso, -365);
+  const year = Number(m[1]) - 1;
+  const month = Number(m[2]);
+  const maxDay = new Date(year, month, 0).getDate();
+  const day = Math.min(Number(m[3]), maxDay);
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function shiftMonthKey(monthKey: string, deltaMonths: number): string {
+  const m = /^(\d{4})-(\d{2})$/.exec(monthKey);
+  if (!m) return monthKey;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1 + deltaMonths, 1));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+function enumerateIsoDatesInRange(fromIso: string, toIso: string, capIso: string): string[] {
+  const effectiveTo = toIso > capIso ? capIso : toIso;
+  if (!fromIso || !effectiveTo || fromIso > effectiveTo) return [];
+  const f = /^(\d{4})-(\d{2})-(\d{2})$/.exec(fromIso);
+  const t = /^(\d{4})-(\d{2})-(\d{2})$/.exec(effectiveTo);
+  if (!f || !t) return [];
+  const startMs = Date.UTC(Number(f[1]), Number(f[2]) - 1, Number(f[3]));
+  const endMs = Date.UTC(Number(t[1]), Number(t[2]) - 1, Number(t[3]));
+  const out: string[] = [];
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  for (let ms = startMs; ms <= endMs; ms += DAY_MS) {
+    const dt = new Date(ms);
+    out.push(
+      `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(
+        dt.getUTCDate()
+      ).padStart(2, "0")}`
+    );
+    if (out.length >= 366) break;
+  }
+  return out;
+}
+
 export interface DeckCardEntry {
   topic: CaTopicItem;
   pageNumberInDate: number;
@@ -396,6 +471,28 @@ export default function DailyCurrentAffairsTab({
   const [activeVectorModal, setActiveVectorModal] = useState<
     "upload" | "documents" | "search" | null
   >(null);
+
+  // =========================================================================
+  // LAST 1-YEAR DROPDOWN, DATE-RANGE MODALS & NON-BLOCKING BACKGROUND JOBS
+  // =========================================================================
+  const [lastYearDropdownOpen, setLastYearDropdownOpen] = useState<boolean>(false);
+  const lastYearDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [caRangeModalMode, setCaRangeModalMode] = useState<"generate" | "download" | null>(null);
+  const [rangeFromDate, setRangeFromDate] = useState<string>(() =>
+    shiftIsoDateDays(getClientTodayIso(), -6)
+  );
+  const [rangeToDate, setRangeToDate] = useState<string>(() => getClientTodayIso());
+  const [rangeCalendarMonth, setRangeCalendarMonth] = useState<string>(() =>
+    getClientTodayIso().slice(0, 7)
+  );
+  const [rangePickingStep, setRangePickingStep] = useState<"from" | "to">("from");
+  const [confirmBatchFillMonthKey, setConfirmBatchFillMonthKey] = useState<string | null>(null);
+  const [startingJobKey, setStartingJobKey] = useState<string | null>(null);
+  const [backgroundJobs, setBackgroundJobs] = useState<CaBackgroundJobDto[]>([]);
+  const [dismissedJobIds, setDismissedJobIds] = useState<string[]>([]);
+  const prevCompletedCountsRef = useRef<Record<string, number>>({});
+  const prevJobStatusesRef = useRef<Record<string, CaBackgroundJobDto["status"]>>({});
+
   const [agentBusy, setAgentBusy] = useState<boolean>(false);
   const [lastAgentErrorShort, setLastAgentErrorShort] = useState<string | null>(null);
   const [backfillBusy, setBackfillBusy] = useState<boolean>(false);
@@ -574,10 +671,78 @@ export default function DailyCurrentAffairsTab({
     [onError, loadVectorStore]
   );
 
+  const fetchBackgroundJobs = useCallback(async () => {
+    try {
+      const res = await api<{ jobs: CaBackgroundJobDto[]; activeCount: number }>(
+        "/current-affairs/jobs/status"
+      );
+      const nextJobs = res.jobs || [];
+      setBackgroundJobs(nextJobs);
+
+      let shouldRefreshArchive = false;
+      for (const job of nextJobs) {
+        const prevCount = prevCompletedCountsRef.current[job.id];
+        const prevStatus = prevJobStatusesRef.current[job.id];
+
+        if (typeof prevCount === "number" && job.completedDates.length > prevCount) {
+          shouldRefreshArchive = true;
+        }
+        if (prevStatus === "running" && job.status !== "running") {
+          shouldRefreshArchive = true;
+          if (job.status === "completed") {
+            onNotify?.("success", `${job.label}: ${job.message}`);
+          } else if (job.status === "cancelled") {
+            onNotify?.("info", `${job.label}: ${job.message}`);
+          } else if (job.status === "failed") {
+            onNotify?.("error", `${job.label}: ${job.message}`);
+          }
+        }
+
+        prevCompletedCountsRef.current[job.id] = job.completedDates.length;
+        prevJobStatusesRef.current[job.id] = job.status;
+      }
+
+      if (shouldRefreshArchive) {
+        void loadArchive(true);
+        void loadVectorStore();
+      }
+    } catch {
+      // Non-blocking background poll
+    }
+  }, [loadArchive, loadVectorStore, onNotify]);
+
   useEffect(() => {
     void loadArchive(false);
     void loadVectorStore();
-  }, [loadArchive, loadVectorStore]);
+    void fetchBackgroundJobs();
+  }, [loadArchive, loadVectorStore, fetchBackgroundJobs]);
+
+  const hasRunningBackgroundJob = useMemo(
+    () => backgroundJobs.some((j) => j.status === "running"),
+    [backgroundJobs]
+  );
+
+  useEffect(() => {
+    if (!hasRunningBackgroundJob) return;
+    const timer = window.setInterval(() => {
+      void fetchBackgroundJobs();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasRunningBackgroundJob, fetchBackgroundJobs]);
+
+  useEffect(() => {
+    if (!lastYearDropdownOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (
+        lastYearDropdownRef.current &&
+        !lastYearDropdownRef.current.contains(e.target as Node)
+      ) {
+        setLastYearDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, [lastYearDropdownOpen]);
 
   // Map editionDate -> edition for fast calendar lookup
   const editionsByDate = useMemo(() => {
@@ -699,9 +864,25 @@ export default function DailyCurrentAffairsTab({
   }, [modalDeckCards.length]);
 
   useEffect(() => {
-    if (!floatingModalOpen && !activeAgentModal && !activeVectorModal) return;
+    if (
+      !floatingModalOpen &&
+      !activeAgentModal &&
+      !activeVectorModal &&
+      !caRangeModalMode &&
+      !lastYearDropdownOpen
+    ) {
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (lastYearDropdownOpen) {
+          setLastYearDropdownOpen(false);
+          return;
+        }
+        if (caRangeModalMode) {
+          setCaRangeModalMode(null);
+          return;
+        }
         if (activeAgentModal) {
           setActiveAgentModal(null);
           return;
@@ -724,7 +905,15 @@ export default function DailyCurrentAffairsTab({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [floatingModalOpen, activeAgentModal, activeVectorModal, goPrevCard, goNextCard]);
+  }, [
+    floatingModalOpen,
+    activeAgentModal,
+    activeVectorModal,
+    caRangeModalMode,
+    lastYearDropdownOpen,
+    goPrevCard,
+    goNextCard,
+  ]);
 
   /**
    * Helper to open the Floating Animated Card Modal for a given month (and optional date).
@@ -805,6 +994,117 @@ export default function DailyCurrentAffairsTab({
       onError(err, "Failed to batch-backfill past days.");
     } finally {
       setBackfillBusy(false);
+    }
+  };
+
+  /**
+   * Starts a non-blocking background generation job (Month Batch Fill or Custom From–To Range).
+   * Returns immediately so the UI remains 100% responsive while live progress polls in the background.
+   * Existing Current Affairs in DB are preserved and never replaced.
+   */
+  const handleStartBackgroundCaJob = async (params: {
+    mode: "month_batch_fill" | "date_range";
+    monthKey?: string;
+    fromDate?: string;
+    toDate?: string;
+  }) => {
+    if (!isAdmin) {
+      onNotify?.("error", "Admin access is required to generate Current Affairs.");
+      return;
+    }
+
+    const key =
+      params.mode === "month_batch_fill"
+        ? `month:${params.monthKey}`
+        : `range:${params.fromDate}:${params.toDate}`;
+    setStartingJobKey(key);
+    try {
+      const res = await api<{
+        alreadyRunning?: boolean;
+        job: CaBackgroundJobDto;
+      }>("/current-affairs/jobs/start", {
+        method: "POST",
+        body: params,
+      });
+
+      const job = res.job;
+      prevCompletedCountsRef.current[job.id] = job.completedDates.length;
+      prevJobStatusesRef.current[job.id] = job.status;
+      setDismissedJobIds((prev) => prev.filter((id) => id !== job.id));
+      setBackgroundJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+      setConfirmBatchFillMonthKey(null);
+      if (params.mode === "date_range") {
+        setCaRangeModalMode(null);
+      }
+
+      if (res.alreadyRunning) {
+        onNotify?.(
+          "info",
+          `${job.label} is already running in the background (${job.progressPct}%).`
+        );
+      } else if (job.status === "completed") {
+        onNotify?.("info", `${job.label}: ${job.message}`);
+      } else {
+        onNotify?.(
+          "info",
+          `${job.label} started in background (${job.queuedDates.length} day(s) queued, ${job.skippedExistingDates.length} existing day(s) preserved). You can keep using the page while progress updates live.`
+        );
+      }
+    } catch (err) {
+      onError(err, "Failed to start background Current Affairs generation.");
+    } finally {
+      setStartingJobKey(null);
+    }
+  };
+
+  const handleCancelBackgroundJob = async (jobId: string) => {
+    if (!isAdmin) return;
+    try {
+      const res = await api<{ job: CaBackgroundJobDto }>(
+        `/current-affairs/jobs/${jobId}/cancel`,
+        { method: "POST" }
+      );
+      setBackgroundJobs((prev) =>
+        prev.map((j) => (j.id === jobId ? res.job : j))
+      );
+      onNotify?.(
+        "info",
+        `Stopping ${res.job.label} after the current date finishes. Already generated topics remain saved.`
+      );
+    } catch (err) {
+      onError(err, "Failed to stop background job.");
+    }
+  };
+
+  const openCaRangeModal = (mode: "generate" | "download") => {
+    setLastYearDropdownOpen(false);
+    const defaultFrom =
+      mode === "download"
+        ? shiftIsoDateDays(todayIso, -29)
+        : shiftIsoDateDays(todayIso, -6);
+    setRangeFromDate(defaultFrom);
+    setRangeToDate(todayIso);
+    setRangeCalendarMonth(todayIso.slice(0, 7));
+    setRangePickingStep("from");
+    setCaRangeModalMode(mode);
+  };
+
+  const handleRangeCalendarDateClick = (isoDate: string) => {
+    if (isoDate > todayIso) return;
+    if (rangePickingStep === "from") {
+      setRangeFromDate(isoDate);
+      if (isoDate > rangeToDate) {
+        setRangeToDate(isoDate);
+      }
+      setRangePickingStep("to");
+    } else {
+      if (isoDate < rangeFromDate) {
+        setRangeToDate(rangeFromDate);
+        setRangeFromDate(isoDate);
+      } else {
+        setRangeToDate(isoDate);
+      }
+      setRangePickingStep("from");
     }
   };
 
@@ -1156,6 +1456,16 @@ export default function DailyCurrentAffairsTab({
             chunksCount: number;
             fileFormat: string;
             scopeLabel: string;
+            embeddingModel?: string;
+            embeddingDims?: number;
+            chunksPreview?: Array<{
+              chunkIndex: number;
+              category: string;
+              headlineEn: string;
+              chars: number;
+              factsCount: number;
+              dims: number;
+            }>;
           }>("/current-affairs/vector-store/upload", {
             method: "POST",
             body: {
@@ -1175,6 +1485,11 @@ export default function DailyCurrentAffairsTab({
               extractedTextHint: uploadTextHint,
             },
           });
+          console.groupCollapsed(
+            `[VectorDB:STORE] ${res.title} (${res.chunksCount} chunks · ${res.embeddingModel || "gemini-embedding-2"} · ${res.embeddingDims || 128}d)`
+          );
+          if (res.chunksPreview?.length) console.table(res.chunksPreview);
+          console.groupEnd();
           uploadedDocsCount += 1;
           totalChunksCreated += res.chunksCount;
         }
@@ -1185,6 +1500,16 @@ export default function DailyCurrentAffairsTab({
           chunksCount: number;
           fileFormat: string;
           scopeLabel: string;
+          embeddingModel?: string;
+          embeddingDims?: number;
+          chunksPreview?: Array<{
+            chunkIndex: number;
+            category: string;
+            headlineEn: string;
+            chars: number;
+            factsCount: number;
+            dims: number;
+          }>;
         }>("/current-affairs/vector-store/upload", {
           method: "POST",
           body: {
@@ -1203,6 +1528,11 @@ export default function DailyCurrentAffairsTab({
             extractedTextHint: uploadTextHint,
           },
         });
+        console.groupCollapsed(
+          `[VectorDB:STORE] ${res.title} (${res.chunksCount} chunks · ${res.embeddingModel || "gemini-embedding-2"} · ${res.embeddingDims || 128}d)`
+        );
+        if (res.chunksPreview?.length) console.table(res.chunksPreview);
+        console.groupEnd();
         uploadedDocsCount = 1;
         totalChunksCreated = res.chunksCount;
       }
@@ -1213,7 +1543,7 @@ export default function DailyCurrentAffairsTab({
       await loadVectorStore();
       onNotify?.(
         "success",
-        `Indexed ${uploadedDocsCount} resource(s) (${totalChunksCreated} bilingual vector chunks) into Vector DB via gemini-embedding-2-preview!`
+        `Indexed ${uploadedDocsCount} resource(s) (${totalChunksCreated} bilingual vector chunks) into Vector DB!`
       );
     } catch (err) {
       onError(err, "Failed to upload & index Current Affairs document into Vector DB.");
@@ -1228,7 +1558,13 @@ export default function DailyCurrentAffairsTab({
     try {
       const res = await api<{
         query: string;
-        results: CaVectorChunkDto[];
+        embeddingModel?: string;
+        scannedChunksCount?: number;
+        results: Array<
+          CaVectorChunkDto & {
+            debugScores?: { rawCosine: number; kwBoost: number; finalScore: number };
+          }
+        >;
       }>("/current-affairs/vector-store/search", {
         method: "POST",
         body: {
@@ -1238,7 +1574,23 @@ export default function DailyCurrentAffairsTab({
           topK: 10,
         },
       });
-      setVectorSearchResults(res.results || []);
+      const rows = res.results || [];
+      console.groupCollapsed(
+        `[VectorDB:SEARCH] "${res.query}" | model=${res.embeddingModel || "gemini-embedding-2"} | scanned=${res.scannedChunksCount ?? rows.length} | topK=${rows.length}`
+      );
+      console.table(
+        rows.map((r, idx) => ({
+          rank: idx + 1,
+          category: r.category,
+          headline: r.headlineEn.slice(0, 60),
+          rawCosine: r.debugScores?.rawCosine ?? r.similarityScore,
+          kwBoost: r.debugScores?.kwBoost ?? 0,
+          finalScore: r.similarityScore,
+          scope: r.scopeLabel,
+        }))
+      );
+      console.groupEnd();
+      setVectorSearchResults(rows);
     } catch (err) {
       onError(err, "Vector DB semantic search failed.");
     } finally {
@@ -1730,21 +2082,69 @@ export default function DailyCurrentAffairsTab({
               View Today&apos;s ({todayIso}) Current Affairs 
             </button>
 
-            {/* Button 2: Download Full 1-Year Categorized Clerkship Mega-Capsule PDF */}
-            <button
-              type="button"
-              onClick={() =>
-                void handleDownloadCategorizedCapsulePdf(
-                  editions,
-                  `WBPSC Clerkship Categorized Mega-Capsule (${monthsArchive.length} Months: Nov 2025 – Nov 2026)`,
-                  `WBPSC-Clerkship-Categorized-CA-Nov2025-Nov2026`
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl transition-colors cursor-pointer shadow-sm"
-            >
-              <FileDown className="w-4 h-4" />
-              Download Last 1-Year PDF ({monthsArchive.length} Months)
-            </button>
+            {/* Button 2: Last 1 Year Current Affairs Dropdown (Generate Range / Download Range & Previous 1 Year) */}
+            <div className="relative" ref={lastYearDropdownRef}>
+              <button
+                type="button"
+                onClick={() => setLastYearDropdownOpen((prev) => !prev)}
+                className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl transition-colors cursor-pointer shadow-sm"
+                aria-expanded={lastYearDropdownOpen}
+                aria-haspopup="menu"
+              >
+                <CalendarIcon className="w-4 h-4" />
+                <span>Last 1 Year Current Affairs</span>
+                <ChevronDown
+                  className={`w-4 h-4 transition-transform duration-150 ${
+                    lastYearDropdownOpen ? "rotate-180" : ""
+                  }`}
+                />
+              </button>
+
+              {lastYearDropdownOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-2 w-72 sm:w-80 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl z-40 p-1.5 space-y-1"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => openCaRangeModal("generate")}
+                    className="w-full text-left flex items-start gap-3 px-3 py-2.5 rounded-lg hover:bg-slate-800/90 transition-colors cursor-pointer group"
+                  >
+                    <span className="p-1.5 rounded-lg bg-sky-500/15 text-sky-300 border border-sky-500/30 mt-0.5 shrink-0">
+                      <Sparkles className="w-4 h-4" />
+                    </span>
+                    <span className="space-y-0.5">
+                      <span className="block text-xs font-bold text-white group-hover:text-sky-300">
+                        Generate Current Affairs
+                      </span>
+                      <span className="block text-[11px] text-slate-400 leading-snug">
+                        Pick From &amp; To dates on calendar. Saves to DB without replacing existing data.
+                      </span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => openCaRangeModal("download")}
+                    className="w-full text-left flex items-start gap-3 px-3 py-2.5 rounded-lg hover:bg-slate-800/90 transition-colors cursor-pointer group"
+                  >
+                    <span className="p-1.5 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 mt-0.5 shrink-0">
+                      <FileDown className="w-4 h-4" />
+                    </span>
+                    <span className="space-y-0.5">
+                      <span className="block text-xs font-bold text-white group-hover:text-emerald-300">
+                        Download Current Affairs
+                      </span>
+                      <span className="block text-[11px] text-slate-400 leading-snug">
+                        Select a custom date range on calendar or download the Previous 1 Year PDF.
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -1830,23 +2230,156 @@ export default function DailyCurrentAffairsTab({
           </div>
         </div>
 
+        {/* Non-Blocking Live Background Generation Progress Strip */}
+        {(() => {
+          const visibleJobs = backgroundJobs.filter(
+            (j) => j.status === "running" || !dismissedJobIds.includes(j.id)
+          );
+          if (visibleJobs.length === 0) return null;
+
+          return (
+            <div className="space-y-2.5">
+              {visibleJobs.map((job) => {
+                const isRunning = job.status === "running";
+                const isCompleted = job.status === "completed";
+                const isFailed = job.status === "failed";
+                return (
+                  <div
+                    key={job.id}
+                    className={`rounded-xl border p-3.5 space-y-2 transition-all ${
+                      isRunning
+                        ? "bg-sky-950/40 border-sky-500/45"
+                        : isCompleted
+                        ? "bg-emerald-950/35 border-emerald-500/40"
+                        : isFailed
+                        ? "bg-rose-950/35 border-rose-500/40"
+                        : "bg-amber-950/35 border-amber-500/40"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {isRunning ? (
+                          <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
+                        ) : isCompleted ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        ) : isFailed ? (
+                          <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                        ) : (
+                          <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+                        )}
+                        <span className="text-xs font-bold text-white truncate">
+                          {job.label}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
+                            isRunning
+                              ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                              : isCompleted
+                              ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                              : isFailed
+                              ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                              : "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                          }`}
+                        >
+                          {isRunning ? `In Progress · ${job.progressPct}%` : job.status}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-mono text-slate-300">
+                          {job.completedDates.length}/{job.queuedDates.length} generated
+                          {job.skippedExistingDates.length > 0
+                            ? ` · ${job.skippedExistingDates.length} kept`
+                            : ""}
+                        </span>
+
+                        {isRunning && isAdmin ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleCancelBackgroundJob(job.id)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-bold bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 cursor-pointer"
+                            title="Stop after current date finishes"
+                          >
+                            <Square className="w-2.5 h-2.5 fill-current" />
+                            Stop
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDismissedJobIds((prev) =>
+                                prev.includes(job.id) ? prev : [...prev, job.id]
+                              )
+                            }
+                            className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                            title="Dismiss status"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ${
+                          isRunning
+                            ? "bg-sky-400"
+                            : isCompleted
+                            ? "bg-emerald-400"
+                            : isFailed
+                            ? "bg-rose-400"
+                            : "bg-amber-400"
+                        }`}
+                        style={{ width: `${Math.max(4, job.progressPct)}%` }}
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                      <span>{job.message}</span>
+                      {isRunning && (
+                        <span className="text-[10px] text-sky-300">
+                          Running in background — page stays fully responsive
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+
         {/* 12-Month Grid (Fixed Max Height with Vertical Scrollbar for responsiveness) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5 max-h-[360px] overflow-y-auto pr-1">
           {monthsArchive.map((m) => {
             const monthEditions = editions.filter((e) => e.monthKey === m.monthKey);
             const totalDaysPossible = getDaysInMonthCount(m.monthKey, todayIso);
             const storedDaysCount = monthEditions.length;
+            const missingDaysCount = Math.max(0, totalDaysPossible - storedDaysCount);
             const coveragePct = Math.min(
               100,
               Math.round((storedDaysCount / Math.max(1, totalDaysPossible)) * 100)
             );
             const isFullMonthStored = storedDaysCount >= totalDaysPossible;
+            const runningMonthJob = backgroundJobs.find(
+              (j) =>
+                j.status === "running" &&
+                j.mode === "month_batch_fill" &&
+                j.monthKey === m.monthKey
+            );
+            const isConfirmingThisMonth = confirmBatchFillMonthKey === m.monthKey;
+            const isStartingThisMonth = startingJobKey === `month:${m.monthKey}`;
 
             return (
               <div
                 key={m.monthKey}
                 onClick={() => openFloatingDeckForMonth(m.monthKey, "all")}
-                className="rounded-xl p-4 border bg-slate-950/90 border-slate-800 hover:border-amber-400/60 hover:bg-slate-950 transition-all cursor-pointer group flex flex-col justify-between space-y-3"
+                className={`rounded-xl p-4 border transition-all cursor-pointer group flex flex-col justify-between space-y-3 ${
+                  runningMonthJob
+                    ? "bg-slate-950 border-sky-500/60"
+                    : "bg-slate-950/90 border-slate-800 hover:border-amber-400/60 hover:bg-slate-950"
+                }`}
               >
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
@@ -1868,9 +2401,9 @@ export default function DailyCurrentAffairsTab({
                     <span>{m.downloadsCount} DLs</span>
                   </div>
 
-                  {/* Clean Monthly Daily Coverage Progress Bar */}
+                  {/* Clean Monthly Daily Coverage Progress Bar + Confirmable Non-Blocking Batch Fill */}
                   <div className="bg-slate-900/90 border border-slate-800/90 rounded-lg p-2 space-y-1.5">
-                    <div className="flex items-center justify-between text-[10px]">
+                    <div className="flex items-center justify-between gap-1.5 text-[10px]">
                       <span
                         className={
                           isFullMonthStored
@@ -1883,21 +2416,62 @@ export default function DailyCurrentAffairsTab({
                           : `📅 ${storedDaysCount} of ${totalDaysPossible} Days (${coveragePct}%)`}
                       </span>
 
-                      {isAdmin && !isFullMonthStored ? (
-                        <button
-                          type="button"
-                          disabled={backfillBusy}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setBackfillMonthKey(m.monthKey);
-                            setBackfillBatchRange("full-month");
-                            void handleAutoBackfillPastDays(m.monthKey, "full-month");
-                          }}
-                          className="px-1.5 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 font-bold cursor-pointer"
-                          title={`Batch-fill unpopulated days of ${m.monthLabelEn}`}
-                        >
-                          + Batch Fill {totalDaysPossible}d
-                        </button>
+                      {runningMonthJob ? (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/40 font-mono font-bold">
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          {runningMonthJob.progressPct}%
+                        </span>
+                      ) : isAdmin && !isFullMonthStored ? (
+                        isConfirmingThisMonth ? (
+                          <div
+                            className="flex items-center gap-1"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              disabled={isStartingThisMonth}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleStartBackgroundCaJob({
+                                  mode: "month_batch_fill",
+                                  monthKey: m.monthKey,
+                                });
+                              }}
+                              className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold cursor-pointer"
+                            >
+                              {isStartingThisMonth ? (
+                                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                              ) : (
+                                <Check className="w-2.5 h-2.5" />
+                              )}
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isStartingThisMonth}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmBatchFillMonthKey(null);
+                              }}
+                              className="p-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                              title="Cancel"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmBatchFillMonthKey(m.monthKey);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 font-bold cursor-pointer"
+                            title={`Batch-fill missing days of ${m.monthLabelEn}`}
+                          >
+                            + Batch Fill {totalDaysPossible}d
+                          </button>
+                        )
                       ) : (
                         <span className="text-slate-400 font-mono">
                           {isFullMonthStored ? `1st–${totalDaysPossible}st` : `${storedDaysCount}d ready`}
@@ -1905,23 +2479,46 @@ export default function DailyCurrentAffairsTab({
                       )}
                     </div>
 
+                    {isConfirmingThisMonth && !runningMonthJob && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="text-[10px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1 leading-snug"
+                      >
+                        Confirm generating{" "}
+                        <strong>{missingDaysCount || totalDaysPossible} missing day(s)</strong>{" "}
+                        in background? Existing {storedDaysCount}d stay intact.
+                      </div>
+                    )}
+
+                    {runningMonthJob && (
+                      <div className="text-[10px] text-sky-300 truncate">
+                        Generating {runningMonthJob.currentDate || "..."} (
+                        {runningMonthJob.completedDates.length}/
+                        {runningMonthJob.queuedDates.length}d)
+                      </div>
+                    )}
+
                     <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
                       <div
                         className={`h-full rounded-full transition-all duration-300 ${
-                          isFullMonthStored ? "bg-emerald-400" : "bg-sky-400"
+                          isFullMonthStored
+                            ? "bg-emerald-400"
+                            : runningMonthJob
+                            ? "bg-sky-400 animate-pulse"
+                            : "bg-sky-400"
                         }`}
-                        style={{ width: `${Math.max(10, coveragePct)}%` }}
+                        style={{
+                          width: `${Math.max(
+                            10,
+                            runningMonthJob ? runningMonthJob.progressPct : coveragePct
+                          )}%`,
+                        }}
                       />
                     </div>
                   </div>
                 </div>
 
-                <div className="pt-2.5 border-t border-slate-800/90 flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-300 group-hover:underline">
-                    <Maximize2 className="w-3 h-3" />
-                    Open Calendar &amp; Cards
-                  </span>
-
+                <div className="pt-2.5 border-t border-slate-800/90 flex items-center justify-end gap-2">
                   <button
                     type="button"
                     onClick={(e) => {
@@ -4295,6 +4892,402 @@ export default function DailyCurrentAffairsTab({
           </div>
         </div>
       )}
+
+      {/* ====================================================================
+          MODAL: LAST 1 YEAR CURRENT AFFAIRS — GENERATE OR DOWNLOAD BY DATE RANGE
+      ==================================================================== */}
+      {caRangeModalMode && (() => {
+        const orderedFrom = rangeFromDate <= rangeToDate ? rangeFromDate : rangeToDate;
+        const orderedTo = rangeFromDate <= rangeToDate ? rangeToDate : rangeFromDate;
+        const allDatesInSelection = enumerateIsoDatesInRange(orderedFrom, orderedTo, todayIso);
+        const existingCompleteCount = allDatesInSelection.filter(
+          (d) => (editionsByDate.get(d)?.topics.length || 0) >= 12
+        ).length;
+        const existingPartialCount = allDatesInSelection.filter((d) => {
+          const count = editionsByDate.get(d)?.topics.length || 0;
+          return count > 0 && count < 12;
+        }).length;
+        const missingCount = Math.max(
+          0,
+          allDatesInSelection.length - existingCompleteCount - existingPartialCount
+        );
+        const rangeEditions = editions.filter(
+          (e) => e.editionDate >= orderedFrom && e.editionDate <= orderedTo
+        );
+        const rangeTopicsCount = rangeEditions.reduce(
+          (sum, ed) => sum + ed.topics.length,
+          0
+        );
+
+        const prevYearFrom = getOneYearAgoIso(todayIso);
+        const prevYearEditions = editions.filter(
+          (e) => e.editionDate >= prevYearFrom && e.editionDate <= todayIso
+        );
+        const prevYearTopicsCount = prevYearEditions.reduce(
+          (sum, ed) => sum + ed.topics.length,
+          0
+        );
+
+        const calendarCells = buildCalendarDays(rangeCalendarMonth);
+        const currentMonthKey = todayIso.slice(0, 7);
+        const canGoNextMonth = shiftMonthKey(rangeCalendarMonth, 1) <= currentMonthKey;
+        const isStartingRange =
+          startingJobKey === `range:${orderedFrom}:${orderedTo}`;
+
+        const applyQuickRange = (fromIso: string, toIso: string) => {
+          const clampedTo = toIso > todayIso ? todayIso : toIso;
+          const clampedFrom = fromIso > clampedTo ? clampedTo : fromIso;
+          setRangeFromDate(clampedFrom);
+          setRangeToDate(clampedTo);
+          setRangeCalendarMonth(clampedTo.slice(0, 7));
+          setRangePickingStep("from");
+        };
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+            onClick={() => setCaRangeModalMode(null)}
+          >
+            <div
+              className="w-full max-w-2xl bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden my-auto"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Modal Header */}
+              <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-800 bg-slate-950/70">
+                <div className="space-y-1">
+                  <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                    {caRangeModalMode === "generate" ? (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Generate Current Affairs (Date Range)
+                      </>
+                    ) : (
+                      <>
+                        <FileDown className="w-3.5 h-3.5" />
+                        Download Current Affairs PDF
+                      </>
+                    )}
+                  </div>
+                  <h3 className="text-base font-bold text-white">
+                    {caRangeModalMode === "generate"
+                      ? "Select From Date & To Date to Generate"
+                      : "Select Date Range or Download Previous 1 Year"}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCaRangeModalMode(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
+                {/* Download Mode Sub-Option: Quick Download Previous 1 Year */}
+                {caRangeModalMode === "download" && (
+                  <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/35 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                        <BookOpen className="w-4 h-4" />
+                        Download Previous 1 Year Complete Capsule
+                      </div>
+                      <p className="text-[11px] text-slate-300">
+                        {formatReadableDate(prevYearFrom, "en")} →{" "}
+                        {formatReadableDate(todayIso, "en")} ·{" "}
+                        <strong className="text-white">
+                          {prevYearEditions.length} stored days
+                        </strong>{" "}
+                        · {prevYearTopicsCount} exam topics
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={prevYearEditions.length === 0}
+                      onClick={() => {
+                        void handleDownloadCategorizedCapsulePdf(
+                          prevYearEditions,
+                          `WBPSC Previous 1-Year Current Affairs Capsule (${prevYearFrom} to ${todayIso})`,
+                          `WBPSC-CA-Previous-1-Year-${prevYearFrom}-to-${todayIso}`
+                        );
+                        setCaRangeModalMode(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 transition-colors cursor-pointer shrink-0"
+                    >
+                      <FileDown className="w-4 h-4" />
+                      Download Previous 1 Year
+                    </button>
+                  </div>
+                )}
+
+                {/* From Date & To Date Inputs + Presets */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-300 block">
+                      From Date
+                    </span>
+                    <input
+                      type="date"
+                      value={orderedFrom}
+                      max={todayIso}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (!val) return;
+                        setRangeFromDate(val);
+                        if (val > orderedTo) setRangeToDate(val);
+                        setRangeCalendarMonth(val.slice(0, 7));
+                        setRangePickingStep("to");
+                      }}
+                      className="w-full bg-slate-950 border border-slate-700 focus:border-emerald-400 rounded-lg px-3 py-2 text-xs text-white font-mono outline-none"
+                    />
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-300 block">
+                      To Date
+                    </span>
+                    <input
+                      type="date"
+                      value={orderedTo}
+                      min={orderedFrom}
+                      max={todayIso}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (!val) return;
+                        const clamped = val > todayIso ? todayIso : val;
+                        setRangeToDate(clamped);
+                        if (clamped < orderedFrom) setRangeFromDate(clamped);
+                        setRangeCalendarMonth(clamped.slice(0, 7));
+                        setRangePickingStep("from");
+                      }}
+                      className="w-full bg-slate-950 border border-slate-700 focus:border-emerald-400 rounded-lg px-3 py-2 text-xs text-white font-mono outline-none"
+                    />
+                  </label>
+                </div>
+
+                {/* Quick Range Presets */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-400 mr-1">Quick Range:</span>
+                  {[
+                    { label: "Last 7 Days", from: shiftIsoDateDays(todayIso, -6) },
+                    { label: "Last 15 Days", from: shiftIsoDateDays(todayIso, -14) },
+                    { label: "Last 30 Days", from: shiftIsoDateDays(todayIso, -29) },
+                    { label: "Last 3 Months", from: shiftIsoDateDays(todayIso, -89) },
+                    { label: "Last 1 Year", from: prevYearFrom },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => applyQuickRange(preset.from, todayIso)}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer transition-colors"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Visual Interactive Calendar */}
+                <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRangeCalendarMonth((prev) => shiftMonthKey(prev, -1))
+                      }
+                      className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 cursor-pointer"
+                      title="Previous Month"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+
+                    <div className="text-center">
+                      <div className="text-xs font-bold text-white">
+                        {formatReadableMonth(rangeCalendarMonth, "en")}
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        Click to pick{" "}
+                        <strong className="text-emerald-300">
+                          {rangePickingStep === "from" ? "From Date" : "To Date"}
+                        </strong>{" "}
+                        · Green dot = stored in DB
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!canGoNextMonth}
+                      onClick={() =>
+                        setRangeCalendarMonth((prev) => shiftMonthKey(prev, 1))
+                      }
+                      className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-35 text-slate-300 border border-slate-700 cursor-pointer"
+                      title="Next Month"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-bold text-slate-400">
+                    {WEEKDAYS.map((wd) => (
+                      <div key={wd} className="py-1">
+                        {wd}
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-7 gap-1">
+                    {calendarCells.map((cell, idx) => {
+                      if (!cell.dateStr || !cell.dayNumber) {
+                        return <div key={`empty-${idx}`} className="h-8" />;
+                      }
+                      const iso = cell.dateStr;
+                      const isFuture = iso > todayIso;
+                      const isStart = iso === orderedFrom;
+                      const isEnd = iso === orderedTo;
+                      const isInRange = iso >= orderedFrom && iso <= orderedTo;
+                      const hasStored = (editionsByDate.get(iso)?.topics.length || 0) > 0;
+
+                      return (
+                        <button
+                          key={iso}
+                          type="button"
+                          disabled={isFuture}
+                          onClick={() => handleRangeCalendarDateClick(iso)}
+                          className={`relative h-8 rounded-lg text-xs font-mono transition-all flex items-center justify-center ${
+                            isFuture
+                              ? "text-slate-600 cursor-not-allowed"
+                              : isStart || isEnd
+                              ? "bg-emerald-500 text-slate-950 font-bold shadow-sm cursor-pointer"
+                              : isInRange
+                              ? "bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 cursor-pointer"
+                              : "bg-slate-900/80 hover:bg-slate-800 text-slate-200 cursor-pointer"
+                          }`}
+                          title={
+                            isFuture
+                              ? "Future date"
+                              : `${iso}${hasStored ? " (Stored in DB)" : " (Not yet generated)"}`
+                          }
+                        >
+                          <span>{cell.dayNumber}</span>
+                          {hasStored && !isFuture && (
+                            <span
+                              className={`absolute bottom-1 w-1.5 h-1.5 rounded-full ${
+                                isStart || isEnd ? "bg-slate-950" : "bg-emerald-400"
+                              }`}
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Live Selection Summary */}
+                {caRangeModalMode === "generate" ? (
+                  <div className="rounded-xl bg-sky-500/10 border border-sky-500/30 p-3.5 space-y-1.5 text-xs">
+                    <div className="font-bold text-sky-200">
+                      Range Summary: {orderedFrom} → {orderedTo} ({allDatesInSelection.length}{" "}
+                      day{allDatesInSelection.length === 1 ? "" : "s"})
+                    </div>
+                    <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
+                      <span>
+                        <strong className="text-emerald-300">{existingCompleteCount}</strong>{" "}
+                        already complete (preserved)
+                      </span>
+                      <span>
+                        <strong className="text-amber-300">{existingPartialCount}</strong>{" "}
+                        partial (top-up only, existing kept)
+                      </span>
+                      <span>
+                        <strong className="text-sky-300">{missingCount}</strong>{" "}
+                        new day(s) to generate
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Existing Current Affairs stored in PostgreSQL will never be replaced — only missing dates and topics are added in the background.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div>
+                      <div className="font-bold text-white">
+                        Selected Range: {orderedFrom} → {orderedTo}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        <strong className="text-emerald-300">{rangeEditions.length}</strong>{" "}
+                        stored day(s) ·{" "}
+                        <strong className="text-sky-300">{rangeTopicsCount}</strong> exam topics ready for PDF
+                      </div>
+                    </div>
+                    {rangeEditions.length === 0 && (
+                      <span className="text-[11px] text-amber-300">
+                        No stored CA in this range yet
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Modal Footer */}
+              <div className="flex flex-wrap items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-800 bg-slate-950/70">
+                <button
+                  type="button"
+                  onClick={() => setCaRangeModalMode(null)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                >
+                  Cancel
+                </button>
+
+                {caRangeModalMode === "generate" ? (
+                  <button
+                    type="button"
+                    disabled={
+                      !isAdmin ||
+                      allDatesInSelection.length === 0 ||
+                      isStartingRange
+                    }
+                    onClick={() =>
+                      void handleStartBackgroundCaJob({
+                        mode: "date_range",
+                        fromDate: orderedFrom,
+                        toDate: orderedTo,
+                      })
+                    }
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 cursor-pointer transition-colors"
+                  >
+                    {isStartingRange ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4" />
+                    )}
+                    {isAdmin
+                      ? `Generate Range (${missingCount + existingPartialCount} Day${
+                          missingCount + existingPartialCount === 1 ? "" : "s"
+                        })`
+                      : "Admin Login Required to Generate"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={rangeEditions.length === 0}
+                    onClick={() => {
+                      void handleDownloadCategorizedCapsulePdf(
+                        rangeEditions,
+                        `WBPSC Current Affairs Capsule (${orderedFrom} to ${orderedTo})`,
+                        `WBPSC-CA-${orderedFrom}-to-${orderedTo}`
+                      );
+                      setCaRangeModalMode(null);
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 cursor-pointer transition-colors"
+                  >
+                    <FileDown className="w-4 h-4" />
+                    Download Selected Range PDF
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
